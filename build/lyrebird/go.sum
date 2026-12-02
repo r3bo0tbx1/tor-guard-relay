@@ -13,11 +13,13 @@ github.com/aws/aws-sdk-go-v2/config v1.33.21/go.mod h1:pVJNXUXaCLu9a/4/liTklg9zR
 github.com/aws/aws-sdk-go-v2/config v1.33.22/go.mod h1:TJpEQoPJXqnD4j4X6II6o5HQdFSuIYBkGpqtNTyyp90=
 github.com/aws/aws-sdk-go-v2/config v1.33.23/go.mod h1:RAPX60IQ+derVWkbQ0zK0+wDZIOLeTaSmfIw1h9nITA=
 github.com/aws/aws-sdk-go-v2/config v1.33.24/go.mod h1:myVUWoiDQr3tZmTHhN9qiALVM8QW2LF3qhobW5D7VRo=
+github.com/aws/aws-sdk-go-v2/config v1.33.25/go.mod h1:r53NM09IWscZ+6CiR0VHDYdSKazgyEQFqeUONVdD3ok=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.3 h1:bh+9VoJ4eDzJVEY6jfdNTBa0Dx7tdr+lWSPNovU1vXc=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.3/go.mod h1:4CNs0EBvjDEpyaXSYCdNeNRhFjHFX2Y373tFUaeTYXA=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.4/go.mod h1:1+m37dCFDT1N/gqK2/qJcRfDF7j7/MEDZqf2fzr40XU=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.5/go.mod h1:pocCtlNZjN5obeULq1nBtiUwER1I/eUOCc3mOWVB4Qs=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.6/go.mod h1:MU//4Jnc2473mFZGIt/ZZDCuZxf4O1i241E1taXijc4=
+github.com/aws/aws-sdk-go-v2/credentials v1.21.7/go.mod h1:YnM7TYbV1J65/yn/4E0Rnj9A/UO2OTeiGNZP8tcYKRw=
 github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.9 h1:oH1E0tjN0g+ZRusbX1dsuat4FJ0z05l8hWaycSbDuNc=
 github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.9/go.mod h1:3ZaQGigIoaS45x9HgnLZ4sP475Fs7QoxU3IsZX/J3h4=
 github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.10/go.mod h1:ACoxGTUf7GMfdWPLWl81qBELG9pSsaAIuJ6C8aqXuTk=
@@ -72,11 +74,13 @@ github.com/aws/aws-sdk-go-v2/service/sts v1.53.0/go.mod h1:MG6N8U9+lY4LqchrlHPqC
 github.com/aws/aws-sdk-go-v2/service/sts v1.53.1/go.mod h1:HeFBzksjwXSkhBvH20Yp2xdgn+e3lHRiVACMMr0mzOU=
 github.com/aws/aws-sdk-go-v2/service/sts v1.53.2/go.mod h1:7f/XsI45+GK2yL0Gg0gojsNXVlXx9+qtCSYk2HdE308=
 github.com/aws/aws-sdk-go-v2/service/sts v1.53.3/go.mod h1:3skcGfglqLhKpz95YNfXrpAZAFZz8OYkj/MH5JxDxkI=
+github.com/aws/aws-sdk-go-v2/service/sts v1.54.0/go.mod h1:3skcGfglqLhKpz95YNfXrpAZAFZz8OYkj/MH5JxDxkI=
 github.com/aws/smithy-go v1.28.9 h1:zkZ058OpNX0iGTK24b+ZUEQSMc11CBA6oO7xtKZfzkY=
 github.com/aws/smithy-go v1.28.9/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/aws/smithy-go v1.28.10/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/aws/smithy-go v1.28.11/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/aws/smithy-go v1.28.12/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
+github.com/aws/smithy-go v1.28.13/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/dchest/siphash v1.2.3 h1:QXwFc8cFOR2dSa/gE6o/HokBMWtLUaNDVd+22aKHeEA=
 github.com/dchest/siphash v1.2.3/go.mod h1:0NvQU092bT0ipiFN++/rXm69QG9tVxLAlQHIXMPAkHc=
