@@ -14,7 +14,7 @@ RUN sha256sum go.mod > /tmp/go.mod.sha256 \
  && sha256sum -c /tmp/go.mod.sha256 \
  && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /usr/bin/lyrebird ./cmd/lyrebird
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS tor-builder
+FROM alpine:3.25.0@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS tor-builder
 RUN sed -i 's/http:/https:/g' /etc/apk/repositories \
  && apk upgrade --no-cache \
  && apk add --no-cache alpine-sdk python3 gnupg libcap-dev libevent-dev libseccomp-dev openssl-dev xz-dev zlib-dev zstd-dev \
@@ -23,7 +23,7 @@ COPY build/tor/ /build/tor/
 USER build
 RUN sh /build/tor/build.sh
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.0@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 ARG BUILD_DATE
 ARG BUILD_VERSION
@@ -42,7 +42,7 @@ LABEL maintainer="rE-Bo0t.bx1 <r3bo0tbx1@brokenbotnet.com>" \
       org.opencontainers.image.vendor="rE-Bo0t.bx1" \
       org.opencontainers.image.authors="rE-Bo0t.bx1 <r3bo0tbx1@brokenbotnet.com>" \
       org.opencontainers.image.url="https://github.com/r3bo0tbx1/tor-guard-relay" \
-      org.opencontainers.image.base.name="docker.io/library/alpine:3.24.4" \
+      org.opencontainers.image.base.name="docker.io/library/alpine:3.25.0" \
       org.torproject.lyrebird.revision="${LYREBIRD_REVISION}" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
 
