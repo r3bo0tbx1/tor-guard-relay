@@ -145,11 +145,11 @@
       "automerge": true
     },
     {
-      "description": "The pinned Renovate validator requires Node ^24.11.0; review both before a runtime major upgrade",
+      "description": "The pinned Renovate validator requires Node ^24.22.3 on the current runtime; review both before a runtime major upgrade",
       "matchManagers": ["github-actions"],
       "matchFileNames": [".github/workflows/validate.yml"],
       "matchDepNames": ["node"],
-      "allowedVersions": "^24.11.0"
+      "allowedVersions": "^24.22.3"
     },
     {
       "description": "Review the independently maintained Go graph as one update batch",
