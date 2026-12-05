@@ -11,6 +11,7 @@ tor-logs/
 *.age
 *.age.part
 __pycache__/
+node_modules/
 *.pyc
 *.md
 CHANGELOG.md
