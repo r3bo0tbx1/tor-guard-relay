@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,40 @@ class SecurityGateTests(unittest.TestCase):
     def test_go_scan_errors_or_incomplete_stream_fail_closed(self):
         for text in ['', '{}', self.go_report() + '{', self.go_report().replace('symbol', 'module')]:
             with self.assertRaises(ValueError): gate.assess_go(text)
+
+
+class BusyBoxAvailabilityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('busybox', ROOT / 'scripts/testing/check-busybox.py')
+        cls.checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.checker)
+
+    def test_probe_uses_signed_target_packages_without_emulation(self):
+        for filename in ('Dockerfile', 'Dockerfile.edge'):
+            text = (ROOT / filename).read_text()
+            probe = self.checker.probe(text, 'arm64')
+            self.assertIn('FROM --platform=$BUILDPLATFORM', probe)
+            self.assertIn('COPY --from=target /etc/apk/keys/', probe)
+            self.assertIn('--arch aarch64', probe)
+            self.assertIn('--no-scripts', probe)
+            self.assertNotIn('--allow-untrusted', probe)
+            self.assertIn('--arch x86_64', self.checker.probe(text, 'amd64'))
+            with self.assertRaises(ValueError):
+                self.checker.probe(text.replace('ssl_client>=', 'other>='), 'arm64')
+
+    def test_either_variant_blocks_readiness_and_both_are_checked(self):
+        for codes, failed in (((1, 0), 'stable'), ((0, 1), 'edge')):
+            with mock.patch('sys.argv', ['check-busybox.py']), \
+                    mock.patch.object(self.checker.subprocess, 'run',
+                                      side_effect=[mock.Mock(returncode=c) for c in codes]) as run:
+                with self.assertRaisesRegex(SystemExit, 'failed for ' + failed):
+                    self.checker.main()
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    self.assertIn('--no-cache', call.args[0])
+                    self.assertIn('--output=type=cacheonly', call.args[0])
+                    self.assertNotIn('--push', call.args[0])
 
 
 class DependencyPinTests(unittest.TestCase):

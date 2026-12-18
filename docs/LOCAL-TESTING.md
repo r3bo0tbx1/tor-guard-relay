@@ -23,6 +23,20 @@ QEMU/binfmt supports short cross-platform version checks, but its user-mode emul
 
 For short emulated checks on Docker Desktop, finish WSL commands before registering binfmt. WSL session changes can reset its registration and cause `exec format error`. Re-register with `docker run --privileged --rm tonistiigi/binfmt --install arm64` after WSL commands finish, then run those checks sequentially with respect to WSL activity.
 
+### 📦 Check ARM64 BusyBox availability before rerunning CI
+
+From the repository root with Docker running, use this quick check when Alpine cannot satisfy the BusyBox requirements.
+
+```sh
+python3 scripts/testing/check-busybox.py
+```
+
+The check reads the stable and edge Dockerfiles, uses each ARM64 base image’s repository list and signing keys, and downloads the required packages into a temporary build stage. It runs on an AMD64 machine without QEMU. Add `--arch amd64` to check AMD64 separately.
+
+- **Both pass** — rerun the failed jobs on the PR. Native image validation and security scans must still pass.
+- **`breaks: world` with an older BusyBox revision** — wait for Alpine to publish the required packages for that architecture.
+- **Registry, signature or download failure** — availability is unknown. Resolve the error and repeat the check.
+
 ### 🍓 ARM64 without a Raspberry Pi
 
 A full-system [QEMU ARM `virt` machine](https://www.qemu.org/docs/master/system/arm/virt.html) runs its own ARM64 Linux kernel, unlike Docker's binfmt user-mode emulation. Install Docker **inside that guest** and run the build/test commands there. CPU emulation is slower than native hardware and does not establish Raspberry Pi performance or hardware compatibility. Hosted native ARM64 candidate jobs remain required before publication.
