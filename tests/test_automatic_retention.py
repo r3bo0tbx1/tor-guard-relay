@@ -244,7 +244,7 @@ class LegacyScopeTests(unittest.TestCase):
                     self.policy['deployment_reviewed_at'] = (NOW - age).isoformat()
                     (work / 'policy.json').write_text(json.dumps(self.policy))
                     with retention_clock(), mock.patch.object(sys, 'argv', arguments), \
-                            mock.patch.object(rebuild, 'Client') as client:
+                            mock.patch.object(rebuild, 'RetentionClient') as client:
                         with mock.patch.dict(os.environ, {'REGISTRY_RETIREMENT_NOTICE_URL': ''}):
                             with self.assertRaisesRegex(ValueError, reason):
                                 rebuild.main()
@@ -295,7 +295,7 @@ class AutomaticApplyTests(unittest.TestCase):
 
     def invoke(self, arguments, automatic=None):
         with retention_clock(), mock.patch.object(sys, 'argv', arguments), \
-                mock.patch.object(rebuild, 'Client', return_value=self.router), \
+                mock.patch.object(rebuild, 'RetentionClient', return_value=self.router), \
                 mock.patch.object(rebuild.prune, 'Packages', return_value=self.ghcr), \
                 mock.patch.object(rebuild.prune, 'release_snapshot', return_value=[]):
             if automatic:

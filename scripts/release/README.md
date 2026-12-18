@@ -85,6 +85,8 @@ The promotion job needs Docker Hub credentials and GitHub package permissions. C
 
 The validation workflow preserves the four names required by the main branch ruleset: `🔍 Lint and Validate`, `🏗️ Build Docker Image`, `🧪 Integration Tests` and `🛡️ Security Scan`. The last three aggregate the complete stable/edge and AMD64/ARM64 candidate matrix, including behavioral acceptance and security policy. They run even after a dependency fails and succeed only when source validation and every image job succeed.
 
+Each native runner uses Docker’s built-in builder for its single architecture. Candidates load as single manifests so the inspected image ID matches the archived image. Syft SBOMs and source evidence are retained separately. Published-image checks also run on matching hardware. Both runtime variants require BusyBox, busybox-binsh and ssl_client at 1.38.0-r12 or newer for CVE-2026-124747. If one Alpine architecture still lacks the fix, wait for its signed index to catch up and rerun the affected jobs before publishing.
+
 Candidate artifacts are replaced on workflow reruns. Architecture images are pushed by digest without staging tags; retained publication evidence records config IDs, architecture digests and index digests. Version and alias tags remain mutable for validated scheduled rebuilds.
 
 ### 🏷️ Registry presentation and safe cleanup
@@ -105,6 +107,8 @@ For superseded rebuilds of the **same version**, see [🛡️ Registry storage a
 The **🗑️🧹** workflow keeps `inventory` as its read-only default. `rebuild-plan` reviews both recorded legacy images and superseded rebuilds without hardcoding the current version. Actual deletion uses the unified notice-gated `rebuild-apply` or `automatic-run` path. They require a completed publication, its later successful full **🔒🧅** audit and matching retained publication evidence. Active release runs block retirement. Publication and cleanup share a registry mutation lock.
 
 Registry maintenance authenticates the pinned `regctl` client directly using password stdin, rather than depending on Docker CLI credential discovery. The job uses an isolated credential file in the runner's temporary directory, verifies both configured registry identities and removes the file even after a failure. Credentials are excluded from retained evidence. Authentication and rate-limit errors remain blocking; they are never interpreted as missing images or permission to delete.
+
+The retention preview reads GHCR first and checks the SHA256 of each manifest body. For matching digests, it reuses the verified bytes in memory only after a fresh Docker Hub HEAD request confirms the digest. A HEAD 404 requires a GET to confirm that the manifest is missing. This reduces Docker Hub pulls during inventory and repeated safety checks. Unique images still require a full read.
 
 The unified retention helper plans both registries before changing either. Docker Hub removes only unreferenced, recorded rebuild manifests and exact reviewed legacy graphs. GHCR removes eligible untagged package versions. Current aliases, complete architecture graphs, two recent builds, original-release images, deployment/rollback pins and unknown images are preserved. It rechecks identities during removal and verifies retained manifests/configs/layers and GitHub release records/assets afterward. Durable deployment records block blind retries after partial failures or lost runners.
 

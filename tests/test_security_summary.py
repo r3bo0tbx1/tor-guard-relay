@@ -36,7 +36,10 @@ class PublishedSecuritySummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result, summary = self.run_check(Path(directory), findings)
         self.assertEqual(result.returncode, 1)
-        self.assertFalse(json.loads(result.stdout)['passed'])
+        assessment = json.loads(result.stdout)
+        self.assertFalse(assessment['passed'])
+        self.assertEqual(assessment['blocking_packages'][0], findings[0])
+        self.assertIsNone(assessment['blocking_packages'][1]['FixedVersion'])
         self.assertIn('FIXABLE | stdlib | v1.26.8 | 1.27.2', summary)
         self.assertIn('No fix reported', summary)
         self.assertIn('| Without a reported fix | 1 |', summary)

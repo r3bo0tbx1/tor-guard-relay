@@ -72,6 +72,13 @@ class SecurityGateTests(unittest.TestCase):
 
 
 class DependencyPinTests(unittest.TestCase):
+    def test_both_runtime_stages_require_the_patched_busybox_packages(self):
+        for filename in ('Dockerfile', 'Dockerfile.edge'):
+            with self.subTest(filename=filename):
+                runtime = (ROOT / filename).read_text().rsplit('\nFROM ', 1)[1]
+                for package in ('busybox', 'busybox-binsh', 'ssl_client'):
+                    self.assertIn(f"'{package}>=1.38.0-r12'", runtime)
+
     def test_mismatched_source_builder_or_missing_source_install_is_rejected(self):
         spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
         pins = importlib.util.module_from_spec(spec)

@@ -18,6 +18,42 @@ spec.loader.exec_module(prune)
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 
 
+class RetentionClient(Client):
+    """Reuse immutable manifest bytes only after a fresh registry digest check."""
+
+    def __init__(self, cwd=None, host=None):
+        super().__init__(cwd, host)
+        self.bodies = {}
+
+    def manifest(self, reference):
+        _, separator, digest = reference.rpartition('@')
+        if not separator or not DIGEST.fullmatch(digest):
+            raise ValueError('Retention requires a full manifest digest')
+        if digest in self.bodies:
+            try:
+                live = self.run('manifest', 'head', reference)
+            except sp.CalledProcessError as error:
+                # A HEAD 404 has no body. Require GET to confirm MANIFEST_UNKNOWN.
+                if 'http 404' not in str(error.stderr):
+                    raise
+            else:
+                if live != digest:
+                    raise ValueError('Registry returned a different manifest digest')
+                return json.loads(self.bodies[digest])
+
+        # Keep exact bytes, including whitespace, for the OCI digest check.
+        try:
+            raw = sp.check_output([self.executable, *self.options, 'manifest', 'get',
+                                   reference, '--format', 'raw-body'], cwd=self.cwd, stderr=sp.PIPE)
+        except sp.CalledProcessError as error:
+            error.stderr = (error.stderr or b'').decode(errors='replace')
+            raise
+        if 'sha256:' + hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError('Registry manifest bytes do not match the requested digest')
+        self.bodies[digest] = raw
+        return json.loads(raw)
+
+
 def stamp(value):
     date = datetime.fromisoformat(value.replace('Z', '+00:00'))
     if date.tzinfo is None:
@@ -336,13 +372,16 @@ def main():
                 raise ValueError('Expected a flat package inventory')
             return items
 
-    client = Client()
+    client = RetentionClient()
     repository = args.owner + '/tor-guard-relay'
     before = prune.release_snapshot(repository)
     reports = []
-    for registry in (args.owner.lower() + '/onion-relay', 'ghcr.io/' + args.owner.lower() + '/onion-relay'):
+    # Read GHCR first so shared publication manifests need only HEAD on Hub.
+    hub = args.owner.lower() + '/onion-relay'
+    for registry in ('ghcr.io/' + hub, hub):
         packages = (SavedPackages() if args.ghcr_inventory else prune.Packages(registry)) if is_ghcr(registry) else None
         reports.append(plan_registry(client, registry, catalog, policy, now, packages, legacy))
+    reports.reverse()  # Keep the reviewed Hub-first plan and apply order.
     fingerprint = hash_json({'policy': policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
                              'releases_before': before, 'registries': reports})
     result = {'plan_sha256': fingerprint, 'deployment_review_complete': policy['deployment_review_complete'],

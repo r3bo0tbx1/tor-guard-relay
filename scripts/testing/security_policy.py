@@ -26,6 +26,11 @@ def assess(report):
             'unfixed_high_critical': sum(not finding.get('FixedVersion') for finding in blockers),
             'secret_findings': len(secrets),
             'blocker_ids': sorted({finding['VulnerabilityID'] for finding in blockers}),
+            'blocking_packages': [
+                {field: finding.get(field) for field in
+                 ('VulnerabilityID', 'PkgName', 'InstalledVersion', 'FixedVersion', 'Severity')}
+                for finding in blockers
+            ],
             'passed': not blockers and not secrets}
 
 

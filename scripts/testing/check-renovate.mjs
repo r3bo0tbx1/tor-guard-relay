@@ -130,6 +130,19 @@ for (const dep of [
 }
 checked('Go security tooling and Alpine updates retain their existing immediate eligibility');
 
+const alpineInput = {
+  ...config, datasource: 'docker', depName: 'alpine', packageName: 'alpine', updateType: 'patch',
+};
+for (const packageFile of ['Dockerfile', 'Dockerfile.edge']) {
+  const rule = await evaluate({ ...alpineInput, manager: 'dockerfile', packageFile });
+  assert.equal(rule.pinDigests === true, packageFile === 'Dockerfile', packageFile);
+}
+for (const packageFile of ['CHANGELOG.md', 'docs/releases/v2.2.0.md', 'README.md']) {
+  const rule = await evaluate({ ...alpineInput, manager: 'custom.regex', packageFile });
+  assert.equal(rule.enabled !== false, packageFile === 'README.md', packageFile);
+}
+checked('Stable Alpine pins include the digest and the package rules exclude published history');
+
 const boundaries = [
   ['github.com/pion/webrtc/v4', 'v4.2.20', 'v4.2.23'],
   ['github.com/pion/ice/v4', 'v4.4.2', 'v4.4.7'],

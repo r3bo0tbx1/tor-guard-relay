@@ -178,6 +178,8 @@ def main():
                        'original_image_ids': [identity for row in rows for identity in row['image_ids'].values()]}
             policy = {'keep_builds': 2, 'grace_days': 7, 'deployment_review_complete': False,
                       'deployment_reviewed_at': None, 'protected_digests': [], 'protected_image_ids': []}
+            # Exercise the same digest checks and repeated HEAD reads as scheduled cleanup.
+            client = rebuild.RetentionClient(work, f'reg={host},tls=disabled')
             plan = rebuild.plan_registry(client, registry, catalog, policy, now)
             assert len(plan['manifest_targets']) == 6
             rebuild.apply_registry(client, plan)

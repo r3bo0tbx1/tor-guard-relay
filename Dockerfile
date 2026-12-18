@@ -48,13 +48,16 @@ LABEL maintainer="rE-Bo0t.bx1 <r3bo0tbx1@brokenbotnet.com>" \
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
+# CVE-2026-124747: reject stale architecture indexes before installing Tor.
+RUN sed -i 's/http:/https:/g' /etc/apk/repositories \
+ && apk upgrade --no-cache \
+ && apk add --no-cache 'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
+
 COPY --from=tor-builder /home/build/output/ /tmp/tor-package/
 RUN set -eux \
- && sed -i 's/http:/https:/g' /etc/apk/repositories \
  && { deluser klogd || true; } \
  && addgroup -g 101 -S tor \
  && adduser -u 100 -S -D -H -h /var/lib/tor -G tor -s /sbin/nologin tor \
- && apk upgrade --no-cache \
  && cp /tmp/tor-package/relay-tor-source.rsa.pub /etc/apk/keys/ \
  && apk add --no-cache /tmp/tor-package/tor-*.apk tini \
  && rm -f /etc/apk/keys/relay-tor-source.rsa.pub \
