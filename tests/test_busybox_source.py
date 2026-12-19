@@ -5,6 +5,7 @@ import io
 import os
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -53,12 +54,53 @@ class BusyBoxTests(unittest.TestCase):
                 with mock.patch.object(source, 'ROOT', Path(tmp)), self.assertRaises(ValueError):
                     source.lock()
 
+    def test_bundled_recipe_matches_reviewed_commit_and_version(self):
+        lock = source.lock()
+        archive = source.ROOT / 'aports.tar.gz'
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), lock['recipe_sha256'])
+        prefix = 'aports-' + lock['aports_commit'] + '-main-busybox/main/busybox/'
+        with tarfile.open(archive, 'r:gz') as recipe:
+            apkbuild = recipe.extractfile(prefix + 'APKBUILD').read().decode()
+        metadata = dict(line.split('=', 1) for line in apkbuild.splitlines()
+                        if line.startswith(('pkgver=', 'pkgrel=')))
+        self.assertEqual(metadata['pkgver'] + '-r' + metadata['pkgrel'], lock['version'])
+
+    def test_changed_recipe_stops_before_network_access(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(source, 'download') as download:
+            with self.assertRaisesRegex(ValueError, 'recipe checksum mismatch'):
+                source.fetch(dict(source.lock(), recipe_sha256='0' * 64), Path(tmp))
+            download.assert_not_called()
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_http_418_uses_pinned_distfiles_without_gitlab(self):
+        body = b'fixture'
+        lock = dict(source.lock(), source_sha256=hashlib.sha256(body).hexdigest())
+        denied = source.urllib.error.HTTPError('https://busybox.net/', 418, 'denied', {}, None)
+        name = 'busybox-' + lock['version'].split('-')[0] + '.tar.bz2'
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                source, 'download', side_effect=[denied, body]) as download:
+            source.fetch(lock, Path(tmp))
+            self.assertEqual(download.call_args_list, [
+                mock.call('https://busybox.net/downloads/' + name),
+                mock.call('https://distfiles.alpinelinux.org/distfiles/edge/' + name)])
+            self.assertEqual((Path(tmp) / 'aports.tar.gz').read_bytes(),
+                             (source.ROOT / 'aports.tar.gz').read_bytes())
+            self.assertEqual((Path(tmp) / name).read_bytes(), body)
+
+    def test_mirror_cannot_override_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                source, 'download', side_effect=[TimeoutError(), b'changed']):
+            with self.assertRaisesRegex(ValueError, 'source checksum mismatch'):
+                source.fetch(source.lock(), Path(tmp))
+            self.assertFalse(list(Path(tmp).iterdir()))
+
     def test_bad_download_cannot_be_used_for_a_build(self):
         for content in (b'', b'changed archive'):
             with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-                    source.urllib.request, 'urlopen', return_value=io.BytesIO(content)):
+                    source.urllib.request, 'urlopen', return_value=io.BytesIO(content)) as request:
                 with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
                     source.fetch(source.lock(), Path(tmp))
+                request.assert_called_once()
                 self.assertFalse(list(Path(tmp).iterdir()))
 
     def test_final_runtime_must_pass_even_for_approved_architecture(self):

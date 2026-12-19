@@ -39,6 +39,7 @@ config/
 !healthcheck.sh
 !build/tor/source.json
 build/busybox/*
+!build/busybox/aports.tar.gz
 !build/busybox/source.json
 !build/busybox/source.py
 !build/busybox/build.sh

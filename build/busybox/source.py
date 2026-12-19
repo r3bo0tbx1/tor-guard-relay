@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Resolve the reviewed Alpine BusyBox exception and verify all build inputs."""
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import subprocess
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
@@ -46,20 +48,27 @@ def select(data, arch, installed):
     return current
 
 
-def download(url, digest, path):
+def download(url):
     with urllib.request.urlopen(url, timeout=120) as response:
-        body = response.read(16 * 1024 * 1024 + 1)
-    if len(body) > 16 * 1024 * 1024 or hashlib.sha256(body).hexdigest() != digest:
-        raise ValueError('BusyBox source checksum mismatch: ' + path.name)
-    path.write_bytes(body)
+        return response.read(16 * 1024 * 1024 + 1)
 
 
 def fetch(data, directory):
-    commit = data['aports_commit']
+    # Keep the reviewed recipe available even when GitLab rejects hosted CI.
+    recipe = (ROOT / 'aports.tar.gz').read_bytes()
+    if hashlib.sha256(recipe).hexdigest() != data['recipe_sha256']:
+        raise ValueError('BusyBox recipe checksum mismatch: aports.tar.gz')
+
     name = 'busybox-' + data['version'].split('-')[0] + '.tar.bz2'
-    download(f'https://gitlab.alpinelinux.org/alpine/aports/-/archive/{commit}/aports-{commit}.tar.gz?path=main/busybox',
-             data['recipe_sha256'], directory / 'aports.tar.gz')
-    download('https://busybox.net/downloads/' + name, data['source_sha256'], directory / name)
+    try:
+        body = download('https://busybox.net/downloads/' + name)
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead):
+        print('BusyBox download unavailable, trying Alpine distfiles with the same pinned checksum')
+        body = download('https://distfiles.alpinelinux.org/distfiles/edge/' + name)
+    if len(body) > 16 * 1024 * 1024 or hashlib.sha256(body).hexdigest() != data['source_sha256']:
+        raise ValueError('BusyBox source checksum mismatch: ' + name)
+    (directory / 'aports.tar.gz').write_bytes(recipe)
+    (directory / name).write_bytes(body)
     (directory / 'version').write_text(data['version'] + '\n')
 
 
