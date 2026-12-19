@@ -26,7 +26,9 @@ const { filterVersions } = await load('workers/repository/process/lookup/filter.
 const { applyVulnerabilityFixFilter } = await load('workers/repository/process/lookup/vulnerability.js');
 const { Vulnerabilities } = await load('workers/repository/process/vulnerabilities.js');
 const { extractPackageFile } = await load('modules/manager/custom/regex/index.js');
-const { matchRegexOrGlobList } = await load('util/string-match.js');
+const { extractPackageFile: extractDockerfile } = await load('modules/manager/dockerfile/index.js');
+const { getMatchingFiles } = await load('workers/repository/extract/file-match.js');
+const { flattenUpdates } = await load('workers/repository/updates/flatten.js');
 const { doAutoReplace } = await load('workers/repository/update/branch/auto-replace.js');
 const { GlobalConfig } = await load('config/global.js');
 const { extractPackageFile: extractActions } = await load('modules/manager/github-actions/extract.js');
@@ -229,7 +231,8 @@ checked('Security monitoring, lowercase summaries and source-aware lock maintena
 
 const alpineManagers = raw.customManagers.filter(manager => manager.depNameTemplate === 'alpine');
 assert.equal(alpineManagers.length, 2, 'Track current Alpine references and the OCI label separately');
-const alpineVersion = (await readFile('Dockerfile', 'utf8')).match(/^FROM alpine:(\d+\.\d+\.\d+)/m)[1];
+const dockerfile = await readFile('Dockerfile', 'utf8');
+const alpineVersion = dockerfile.match(/^FROM alpine:(\d+\.\d+\.\d+)/m)[1];
 const nextAlpine = alpineVersion.replace(/\d+$/, patch => Number(patch) + 1);
 const trackedFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'],
   { encoding: 'utf8' }).trim().split('\n');
@@ -237,22 +240,55 @@ const covered = new Set();
 const alpineScratch = await mkdtemp(path.join(tmpdir(), 'relay-renovate-alpine-'));
 GlobalConfig.set({ localDir: alpineScratch });
 try {
+  const dockerDeps = extractDockerfile(dockerfile, 'Dockerfile', config.dockerfile).deps;
+  const stages = dockerDeps.filter(dep => dep.depName === 'alpine');
+  assert.deepEqual(stages.map(dep => dep.depType), ['stage', 'final']);
+  assert.match(stages[0].currentDigest, /^sha256:[a-f0-9]{64}$/);
+  const changes = update => flattenUpdates({ ...config, semanticCommits: 'disabled' }, {
+    dockerfile: [{ packageFile: 'Dockerfile', deps: dockerDeps.map(dep => ({
+      ...dep, updates: dep.depName === 'alpine' ? [update] : [],
+    })) }],
+  });
+  for (const newDigest of [undefined, null, stages[0].currentDigest]) {
+    assert.equal((await changes({ updateType: 'patch', newValue: nextAlpine, newDigest })).length, 0);
+  }
+  const fresh = 'sha256:' + 'a'.repeat(64);
+  for (const [updateType, newValue] of [['patch', nextAlpine], ['digest', alpineVersion]]) {
+    let updated = dockerfile;
+    const replacements = await changes({ updateType, newValue, newDigest: fresh });
+    assert.equal(replacements.length, 2);
+    for (const rule of replacements) {
+      assert.equal(rule.groupName, '🐳 Alpine Base Image');
+      updated = await doAutoReplace(rule, updated, false);
+      assert.equal(typeof updated, 'string');
+    }
+    assert.equal(updated, dockerfile.replaceAll(stages[0].replaceString, `alpine:${newValue}@${fresh}`));
+    checked(`Alpine ${updateType} replacement updates both stable FROM pins together`);
+  }
+  const targets = alpineManagers.map(manager => new Set(getMatchingFiles(
+    { ...manager, manager: 'regex' }, trackedFiles)));
+  assert.equal(targets.filter(files => files.has('Dockerfile')).length, 1,
+    'Only the OCI label manager may touch the stable Dockerfile');
+  assert(!targets.some(files => files.has('Dockerfile.edge')));
   for (const file of new Set(trackedFiles)) {
     if (!/\.(?:md|sh|ya?ml|json)$/.test(file) && file !== 'Dockerfile') continue;
     const text = await readFile(file, 'utf8');
     const history = file === 'CHANGELOG.md' || file.startsWith('docs/releases/');
-    for (const manager of alpineManagers) {
-      const matches = matchRegexOrGlobList(file, manager.managerFilePatterns);
-      if (history) assert.equal(matches, false, `${file}: historical facts must not be proposed for update`);
-      if (!matches) continue;
+    for (const [index, manager] of alpineManagers.entries()) {
+      if (!targets[index].has(file)) continue;
       const extracted = extractPackageFile(text, file, manager);
       if (!extracted) continue;
       let updated = text;
       for (const [depIndex, dep] of extracted.deps.entries()) {
-        assert.equal(dep.currentValue, alpineVersion, `${file}: current Alpine reference drifted`);
         const rule = await applyPackageRules({ ...config, manager: 'custom.regex', ...dep,
           packageName: dep.packageName ?? dep.depName,
           packageFile: file, updateType: 'patch' }, 'update-type');
+        if (history) {
+          assert.equal(rule.enabled, false, `${file}: historical facts must not be proposed for update`);
+          continue;
+        }
+        assert.notEqual(rule.enabled, false);
+        assert.equal(dep.currentValue, alpineVersion, `${file}: current Alpine reference drifted`);
         assert.equal(rule.groupName, '🐳 Alpine Base Image');
         assert.equal(rule.groupSingleUpdates, true);
         assert.equal(rule.automerge, false);
@@ -260,6 +296,7 @@ try {
           manager: 'regex', packageFile: file, depIndex, newValue: nextAlpine }, updated, false);
         assert.equal(typeof updated, 'string', `${file}: Renovate must produce a real replacement`);
       }
+      if (history) continue;
       const after = extractPackageFile(updated, file, manager);
       assert.equal(after.deps.length, extracted.deps.length, `${file}: preserve every reference`);
       assert(after.deps.every(dep => dep.currentValue === nextAlpine), `${file}: update every occurrence`);

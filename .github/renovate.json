@@ -47,7 +47,7 @@
     },
     {
       "customType": "regex",
-      "managerFilePatterns": ["/\\.(?:md|sh|ya?ml|json)$/", "!CHANGELOG.md", "!docs/releases/**"],
+      "managerFilePatterns": ["/\\.(?:md|sh|ya?ml|json)$/"],
       "matchStrings": ["(?:alpine:|Alpine(?: Linux)? )(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
       "depNameTemplate": "alpine",
       "datasourceTemplate": "docker",
@@ -81,6 +81,15 @@
       "matchFileNames": ["Dockerfile"],
       "matchPackageNames": ["alpine"],
       "pinDigests": true
+    },
+    {
+      "description": "Reject stable Alpine tag upgrades without a fresh Docker index digest",
+      "matchManagers": ["dockerfile"],
+      "matchFileNames": ["Dockerfile"],
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["alpine"],
+      "matchJsonata": ["(isPatch or isMinor or isMajor) and ($not($exists(newDigest)) or newDigest = null or newDigest = currentDigest)"],
+      "enabled": false
     },
     {
       "description": "Never rewrite Alpine versions in published history",
