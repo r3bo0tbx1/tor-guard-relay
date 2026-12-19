@@ -1,5 +1,4 @@
 #!/bin/sh
-# Use only Ubuntu's signed archives. Unrelated runner vendor feeds can fail.
 set -eu
 
 case "$1" in

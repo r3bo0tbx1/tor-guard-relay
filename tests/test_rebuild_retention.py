@@ -359,8 +359,6 @@ class RebuildTests(unittest.TestCase):
         report = self.plan()
         manifest = next(value for value in report['protected']['manifests'].values() if value.get('config'))
         manifest['layers'] = [{'digest': digest('missing-layer')}]
-        # Make the immutable manifest agree with the preview; it is the missing
-        # blob, rather than a changed manifest, which must stop the operation.
         key = next(key for key, value in report['protected']['manifests'].items() if value is manifest)
         self.fixture.manifests[key] = copy.deepcopy(manifest)
         original = self.fixture.run

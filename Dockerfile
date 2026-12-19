@@ -61,7 +61,6 @@ LABEL maintainer="rE-Bo0t.bx1 <r3bo0tbx1@brokenbotnet.com>" \
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
-# Prefer signed Alpine packages. Only a reviewed stale revision can use the offline build.
 RUN --mount=type=bind,from=busybox-builder,source=/home/build/output,target=/tmp/busybox-package \
     --mount=type=bind,source=build/busybox/install.sh,target=/tmp/install-busybox.sh \
     sed -i 's/http:/https:/g' /etc/apk/repositories \

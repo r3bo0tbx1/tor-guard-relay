@@ -116,7 +116,6 @@ def main():
                     prepared.append(prepare_archive(client, directory, variant, arch, '2.2.0', SOURCE))
             rows = promote(client, prepared, [registry], '2.2.0', work / 'published.json')
             assert set(client.run('tag', 'ls', registry).splitlines()) == {'2.2.0', 'latest', 'edge'}
-            # Add exactly the legacy clutter, plus an old rollback alias.
             client.run('image', 'copy', registry + ':2.2.0', registry + ':2.1.0')
             client.run('image', 'copy', registry + ':edge', registry + ':2.2.0-edge')
             for item in prepared:
@@ -134,12 +133,9 @@ def main():
                     assert config['architecture'] == arch
             again = tidy.tidy(client, registry, '2.2.0', SOURCE, True, work / 'again.json')
             assert not again['targets']
-            # Retire an alias sharing the current graph without deleting children.
             plan = prune.plan_registry(client, registry, '2.2.0', ['2.1.0'])
             prune.apply_registry(client, plan)
             assert set(client.run('tag', 'ls', registry).splitlines()) == {'2.2.0', 'latest', 'edge'}
-            # Publish real older-version fixtures separately, then retire their
-            # indexes and architecture children from the retained repository.
             older = []
             for variant in VARIANTS:
                 for arch in ARCHES:
@@ -157,8 +153,6 @@ def main():
             assert set(client.run('tag', 'ls', registry).splitlines()) == {'2.2.0', 'latest', 'edge'}
             repeated = prune.plan_registry(client, registry, '2.2.0', ['2.1.0'], packages)
             assert not repeated['package_targets'] and not repeated['tag_targets']
-            # Rebuilds share a VERSION label, but have distinct config/manifests.
-            # Publish stale/previous builds only in this loopback fixture registry.
             now = datetime.now(timezone.utc)
             history = []
             for build, days in (('stale', 30), ('previous', 5)):
@@ -178,7 +172,6 @@ def main():
                        'original_image_ids': [identity for row in rows for identity in row['image_ids'].values()]}
             policy = {'keep_builds': 2, 'grace_days': 7, 'deployment_review_complete': False,
                       'deployment_reviewed_at': None, 'protected_digests': [], 'protected_image_ids': []}
-            # Exercise the same digest checks and repeated HEAD reads as scheduled cleanup.
             client = rebuild.RetentionClient(work, f'reg={host},tls=disabled')
             plan = rebuild.plan_registry(client, registry, catalog, policy, now)
             assert len(plan['manifest_targets']) == 6

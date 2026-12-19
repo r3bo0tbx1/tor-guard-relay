@@ -84,7 +84,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -144,7 +143,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -168,8 +166,6 @@ jobs:
           file: ${{ matrix.variant == 'edge' && '.release-source/Dockerfile.edge' || '.release-source/Dockerfile' }}
           platforms: linux/${{ matrix.arch }}
           builder: default
-          # Load a single manifest so docker inspect and the imported archive agree.
-          # Release evidence and Syft SBOMs are produced separately.
           provenance: false
           load: true
           push: false
@@ -352,7 +348,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}

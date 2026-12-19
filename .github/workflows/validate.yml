@@ -102,8 +102,6 @@ jobs:
           file: ${{ matrix.variant == 'edge' && 'Dockerfile.edge' || 'Dockerfile' }}
           platforms: linux/${{ matrix.arch }}
           builder: default
-          # Load a single manifest so docker inspect and the imported archive agree.
-          # Release evidence and Syft SBOMs are produced separately.
           provenance: false
           load: true
           push: false

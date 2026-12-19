@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run as the unprivileged package builder with networking disabled.
 set -eu
 cd /home/build
 test -e source/version || exit 0
@@ -16,19 +15,13 @@ echo 'PACKAGER_PRIVKEY="/home/build/.abuild/relay-busybox.rsa"' > .abuild/abuild
 umask 022
 cd recipe
 export APK="/sbin/apk --keys-dir /home/build/.abuild"
-# Use Alpine's normal build phases, including both test suites. The upstream
-# wget tests contact Google. Run only offline cases in the isolated build.
 export SKIP_INTERNET_TESTS=1
 abuild -d -m validate clean fetch unpack prepare
-# musl strptime(%z) accepts +0000 but rejects Z. Keep the same UTC assertion
-# with a numeric offset on affected builders. Never change compiled sources.
 if ! TZ=UTC busybox date -d '1999-1-2 3:4:5Z' >/dev/null 2>&1; then
     fixture="src/busybox-${version%-r*}/testsuite/date/date-timezone"
     grep -Fq '1999-1-2 3:4:5Z' "$fixture"
     sed -i 's/1999-1-2 3:4:5Z/1999-1-2 3:4:5 +0000/' "$fixture"
 fi
-# BuildKit user-mode QEMU exposes "exe" instead of the kernel script name.
-# Restore the fixture's basename only there. Keep every pidof assertion intact.
 if [ -x /dev/.buildkit_qemu_emulator ]; then
     fixture="src/busybox-${version%-r*}/testsuite/pidof.tests"
     grep -Fq 'testing "pidof this"' "$fixture"

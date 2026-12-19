@@ -18,7 +18,6 @@ PACKAGES = source.PACKAGES
 
 
 def probe(text, arch, watch=False):
-    # Accept only the runtime base and constraints used by our two Dockerfiles.
     runtime = text.rsplit('\nFROM ', 1)[-1]
     base = runtime.splitlines()[0]
     if not re.fullmatch(r'alpine:(?:edge|\d+\.\d+\.\d+@sha256:[0-9a-f]{64})', base):
@@ -29,7 +28,6 @@ def probe(text, arch, watch=False):
     requirements = ' '.join(f"'{name}>={version}'" for name, version in floors)
     if watch:
         requirements = ' '.join(PACKAGES)
-    # Use the target's trusted keys and repositories with the host's native apk.
     return f"""FROM {base} AS target
 FROM --platform=$BUILDPLATFORM {base} AS packages
 COPY --from=target /etc/apk/keys/ /probe/etc/apk/keys/

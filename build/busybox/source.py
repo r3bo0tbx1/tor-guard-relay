@@ -54,7 +54,6 @@ def download(url):
 
 
 def fetch(data, directory):
-    # Keep the reviewed recipe available even when GitLab rejects hosted CI.
     recipe = (ROOT / 'aports.tar.gz').read_bytes()
     if hashlib.sha256(recipe).hexdigest() != data['recipe_sha256']:
         raise ValueError('BusyBox recipe checksum mismatch: aports.tar.gz')

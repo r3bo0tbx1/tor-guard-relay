@@ -33,7 +33,6 @@ class RetentionClient(Client):
             try:
                 live = self.run('manifest', 'head', reference)
             except sp.CalledProcessError as error:
-                # A HEAD 404 has no body. Require GET to confirm MANIFEST_UNKNOWN.
                 if 'http 404' not in str(error.stderr):
                     raise
             else:
@@ -41,7 +40,6 @@ class RetentionClient(Client):
                     raise ValueError('Registry returned a different manifest digest')
                 return json.loads(self.bodies[digest])
 
-        # Keep exact bytes, including whitespace, for the OCI digest check.
         try:
             raw = sp.check_output([self.executable, *self.options, 'manifest', 'get',
                                    reference, '--format', 'raw-body'], cwd=self.cwd, stderr=sp.PIPE)
@@ -94,8 +92,6 @@ def visit_optional(graph, digest):
     try:
         graph.visit(digest)
     except sp.CalledProcessError as error:
-        # A present parent with a missing child is an incomplete graph, not an
-        # already-retired root. Keep every non-404 error blocking as well.
         if digest in graph.manifests or not missing(error):
             raise
         return False
@@ -164,7 +160,7 @@ def legacy_roots(graph, legacy, keep):
                 raise ValueError('Legacy graph differs from the reviewed complete architecture build')
         for digest in approved:
             if not visit_optional(graph, digest):
-                continue  # A completed prior cleanup is idempotent.
+                continue
             if not graph.closure([digest]) <= set(approved) or not graph.versions(digest) <= {version}:
                 raise ValueError('Legacy image differs from its reviewed retirement scope')
             roots.add(digest)
@@ -214,7 +210,7 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
             if index < policy['keep_builds'] or now - build['when'] < timedelta(days=policy['grace_days']):
                 retained.update(build['roots'])
     for digest in policy['protected_digests']:
-        graph.visit(digest)  # A missing explicit protection is an error, never ignored.
+        graph.visit(digest)
         retained.add(digest)
     entries = [] if packages is None else packages.versions()
     by_digest, identities = {}, set()
@@ -232,18 +228,12 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
         raise ValueError('Incomplete package inventory')
     candidate_graph = graph.closure(known)
     retained.update(digest for digest in by_digest if digest not in candidate_graph)
-    # Docker's containerd image store can report a manifest/index digest as .Id;
-    # the classic image store reports a config digest. Resolve either form before
-    # permitting deletion, rather than treating every engine ID as a config ID.
     engine_ids = set(policy['protected_image_ids'])
     unresolved = engine_ids - set(graph.manifests) - set(graph.configs)
     if unresolved:
         raise ValueError('Deployed image identities cannot be resolved in the registry graph')
     protected_configs = set(originals) | (engine_ids & set(graph.configs))
-    # Original release evidence also retains Docker's raw .Id representation.
-    # A containerd manifest/index ID must protect its complete pull graph too.
     protected_manifests = engine_ids | (set(originals) & set(graph.manifests))
-    # Protect parents too, so a deployed child can still be pulled through its index.
     for digest in graph.manifests:
         closure = graph.closure([digest])
         if closure & protected_manifests or any(
@@ -293,13 +283,11 @@ def apply_registry(client, report, packages=None, save=lambda: None):
                 raise ValueError('Package deletion target changed')
         attempt = {'digest': digest, 'package_id': item['id'] if packages is not None else None, 'status': 'requested'}
         report['attempts'].append(attempt)
-        save()  # A server timeout can still mean deletion was accepted asynchronously.
+        save()
         if packages is not None:
             packages.delete(item['id'])
             report['removed_packages'].append(item)
         else:
-            # Hub rejects manifests still referenced by another image/tag.
-            # Never force deletion, delete blobs, or retry an uncertain failure.
             client.run('manifest', 'delete', report['registry'] + '@' + digest)
             report['removed_manifests'].append(digest)
         attempt['status'] = 'completed'
@@ -376,12 +364,11 @@ def main():
     repository = args.owner + '/tor-guard-relay'
     before = prune.release_snapshot(repository)
     reports = []
-    # Read GHCR first so shared publication manifests need only HEAD on Hub.
     hub = args.owner.lower() + '/onion-relay'
     for registry in ('ghcr.io/' + hub, hub):
         packages = (SavedPackages() if args.ghcr_inventory else prune.Packages(registry)) if is_ghcr(registry) else None
         reports.append(plan_registry(client, registry, catalog, policy, now, packages, legacy))
-    reports.reverse()  # Keep the reviewed Hub-first plan and apply order.
+    reports.reverse()
     fingerprint = hash_json({'policy': policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
                              'releases_before': before, 'registries': reports})
     result = {'plan_sha256': fingerprint, 'deployment_review_complete': policy['deployment_review_complete'],
@@ -404,14 +391,11 @@ def main():
             summary.write('\n📎 Review the protection graphs and limitations in the retained artifact before any removal.\n')
     if args.apply:
         confirm_plan(fingerprint, args.confirm_plan)
-        # Recheck BOTH registries before the first deletion.
         for report in reports:
             verify(client, report, prune.Packages(report['registry']) if is_ghcr(report['registry']) else None)
             verify_layers(client, report)
         deployment = None
         if automatic and any(report['manifest_targets'] or report['package_targets'] for report in reports):
-            # This durable intent survives a killed runner and expired artifacts.
-            # A later run cannot blindly retry a partially applied plan.
             deployment = automatic.start(repository, fingerprint, gate['contract_sha256'])
             result['cleanup_deployment_id'] = deployment
             save()
