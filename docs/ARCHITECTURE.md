@@ -858,7 +858,7 @@ flowchart LR
     subgraph Source["📁 Reviewed inputs"]
         Pin["🧅 Lyrebird source SHA"]
         Lock["🔒 Independent go.mod / go.sum"]
-        Go["🐹 Go 1.27.3 builder digest"]
+        Go["🐹 Go builder digest"]
         TorPin["🔐 Tor version, checksum and release keys"]
         Files["📜 POSIX libraries and tools"]
     end
@@ -866,7 +866,7 @@ flowchart LR
         Native["🔨 Native builder / target cross-compile"]
         TorBuild["🧅 Authenticate source / build and test Tor"]
         TorAPK["📦 Signed Tor APK and provenance"]
-        Stable["🐧 Stable Alpine 3.25.0 digest"]
+        Stable["🐧 Stable Alpine 3.25.1 digest"]
         Edge["🧪 Alpine edge"]
         Matrix["🌍 Stable / edge × AMD64 / ARM64"]
     end

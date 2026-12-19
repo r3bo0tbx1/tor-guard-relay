@@ -207,10 +207,10 @@ After any migration:
 **Fix**:
 ```bash
 # Check ownership
-docker run --rm -v <volume>:/data alpine:3.25.0 ls -ldn /data
+docker run --rm -v <volume>:/data alpine:3.25.1 ls -ldn /data
 
 # Fix if needed (Alpine tor user is UID 100)
-docker run --rm -v <volume>:/data alpine:3.25.0 chown -R 100:101 /data
+docker run --rm -v <volume>:/data alpine:3.25.1 chown -R 100:101 /data
 ```
 
 ### Issue: Fingerprint Changed

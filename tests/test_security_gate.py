@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -5,12 +6,16 @@ import tempfile
 import unittest
 from unittest import mock
 import shutil
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 path = ROOT / "scripts/testing/security_policy.py"
 spec = importlib.util.spec_from_file_location("gate", path)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
+pins = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pins)
 
 
 class SecurityGateTests(unittest.TestCase):
@@ -114,10 +119,47 @@ class DependencyPinTests(unittest.TestCase):
                 for package in ('busybox', 'busybox-binsh', 'ssl_client'):
                     self.assertIn(f"'{package}>=1.38.0-r13'", runtime)
 
+    def test_alpine_pin_requires_two_matching_stages_and_label(self):
+        text = (ROOT / 'Dockerfile').read_text()
+        version, digest = pins.stable_pin(text)
+        for invalid in (text.replace('@' + digest, ''), text.replace(digest, 'sha256:bad'),
+                        text.replace(version, '0.0.0', 1), text.replace('alpine:' + version + '"', 'alpine:edge"')):
+            with self.subTest(pin=version), self.assertRaises(ValueError):
+                pins.stable_pin(invalid)
+
+    def test_alpine_index_rejects_stale_digest_and_missing_linux_platform(self):
+        for arches in (['amd64'], ['arm64'], ['amd64', 'arm64']):
+            raw = json.dumps({'manifests': [{'platform': {'os': 'linux', 'architecture': arch}}
+                                             for arch in arches]}).encode()
+            digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
+            with mock.patch.object(subprocess, 'check_output', return_value=raw):
+                with self.assertRaisesRegex(ValueError, 'Docker Hub returned'):
+                    pins.verify_alpine_index('3.25.1', 'sha256:' + '0' * 64)
+                if len(arches) == 2:
+                    pins.verify_alpine_index('3.25.1', digest)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'AMD64 and ARM64'):
+                        pins.verify_alpine_index('3.25.1', digest)
+
+    def test_alpine_lookup_only_for_changed_pins(self):
+        text = (ROOT / 'Dockerfile').read_text()
+        version, digest = pins.stable_pin(text)
+        for previous in (text, text.replace(version, '0.0.0'), text.replace(digest, 'sha256:' + '0' * 64)):
+            with mock.patch.object(subprocess, 'check_output', return_value=previous), \
+                    mock.patch.object(pins, 'verify_alpine_index') as verify:
+                pins.inspect_pins(ROOT, verify_alpine=True, base='HEAD^1')
+                if previous == text:
+                    verify.assert_not_called()
+                else:
+                    verify.assert_called_once_with(version, digest)
+
+    def test_alpine_registry_failure_blocks_after_retries(self):
+        with mock.patch.object(subprocess, 'check_output', side_effect=subprocess.TimeoutExpired('docker', 60)) as run, \
+                mock.patch.object(pins.time, 'sleep'), self.assertRaises(subprocess.TimeoutExpired):
+            pins.verify_alpine_index('3.25.1', 'sha256:' + '0' * 64)
+        self.assertEqual(run.call_count, 3)
+
     def test_mismatched_source_builder_or_missing_source_install_is_rejected(self):
-        spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
-        pins = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pins)
         for change in ('base', 'package', 'source'):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -137,9 +179,6 @@ class DependencyPinTests(unittest.TestCase):
                     pins.inspect_pins(root)
 
     def test_source_metadata_or_variant_pin_drift_is_rejected(self):
-        spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
-        pins = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(pins)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(ROOT / 'build/tor', root / 'build/tor')

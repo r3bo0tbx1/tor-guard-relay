@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: 📥 Check out source
         uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 2
       - name: 🔍 Lint workflow contracts
         uses: raven-actions/actionlint@v2.3.0
       - name: 🐋 Lint Dockerfile
@@ -31,7 +33,11 @@ jobs:
       - name: 🔍 Source checks and regression tests
         run: |
           python3 scripts/release/check-versions.py
-          python3 scripts/testing/check-dependency-pins.py
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 scripts/testing/check-dependency-pins.py --verify-alpine --base HEAD^1
+          else
+            python3 scripts/testing/check-dependency-pins.py
+          fi
           python3 scripts/testing/check-templates.py
           python3 scripts/testing/check-docs.py
           version=$(python3 scripts/release/check-versions.py --print-version)

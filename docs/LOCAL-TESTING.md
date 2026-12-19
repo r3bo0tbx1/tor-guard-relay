@@ -23,6 +23,18 @@ QEMU/binfmt supports short cross-platform version checks, but its user-mode emul
 
 For short emulated checks on Docker Desktop, finish WSL commands before registering binfmt. WSL session changes can reset its registration and cause `exec format error`. Re-register with `docker run --privileged --rm tonistiigi/binfmt --install arm64` after WSL commands finish, then run those checks sequentially with respect to WSL activity.
 
+### 🐳 Verify the stable Alpine image
+
+Run this from the repository root with Docker Buildx available.
+
+```sh
+python3 scripts/testing/check-dependency-pins.py --verify-alpine
+```
+
+Both stable `FROM` lines must use the same version and multi-platform index digest. The OCI base label must match the version. Renovate groups these updates with current examples. When a PR changes the pin, CI checks the digest against Docker Hub and requires Linux AMD64 and ARM64 in the index. Unrelated PRs skip the registry lookup.
+
+If a version bump keeps the old digest, request a Renovate rebase and verify the resulting diff. Use the index digest shown by `docker buildx imagetools inspect alpine:<version>`. Individual platform digests cannot replace it. Keep `Dockerfile.edge` on its rolling tag.
+
 ### 📦 Check ARM64 BusyBox availability before rerunning CI
 
 From the repository root with Docker running, use this quick check when Alpine cannot satisfy the BusyBox requirements.
