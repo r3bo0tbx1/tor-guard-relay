@@ -172,12 +172,15 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: test "$(docker version --format '{{.Server.Arch}}')" = "$EXPECTED_ARCH"
-      - name: 🏗️ Prepare image builder
-        uses: docker/setup-buildx-action@v4.4.1
+      - name: 🏗️ Verify the runner's built-in Docker builder
+        run: docker buildx inspect default --bootstrap
       - name: 🔍 Check source and metadata pins
         run: python3 scripts/testing/check-dependency-pins.py
       - name: 🛡️ Check current source and independently maintained Go graph
         run: python3 scripts/testing/check-go-vulns.py --arch ${{ matrix.arch }} --output govulncheck.json
+      - name: 📦 Check signed Alpine BusyBox availability
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 scripts/testing/check-busybox.py --watch --arch ${{ matrix.arch }}
       - name: 📎 Retain source assessment
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -212,7 +215,7 @@ jobs:
     if: >-
       github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -224,10 +227,10 @@ jobs:
     steps:
       - name: 📥 Check out source
         uses: actions/checkout@v7.0.1
-      - name: 🌐 Prepare cross-platform version checks
-        uses: docker/setup-qemu-action@v4.4.0
-      - name: 🏗️ Prepare image builder
-        uses: docker/setup-buildx-action@v4.4.1
+      - name: 🧭 Verify native audit host
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: test "$(docker version --format '{{.Server.Arch}}')" = "$EXPECTED_ARCH"
       - name: 🔑 Authenticate GHCR
         uses: docker/login-action@v4.8.0
         if: matrix.registry == 'ghcr'
@@ -264,6 +267,7 @@ jobs:
           version: v0.77.0
           format: json
           output: trivy.json
+          timeout: 12m
           scanners: vuln,secret
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           ignore-unfixed: false

@@ -4,6 +4,8 @@ SPDX-License-Identifier: MIT
 > [!IMPORTANT]
 > 🧅 **v2.2.1 source:** Builds use the [reviewed Tor source pin](build/tor/source.json) from authenticated upstream source on each matching Alpine base. Review the [source-update and torrc guidance](docs/MIGRATION.md#-reviewed-tor-source-updates) and the [original release notes](docs/releases/v2.2.1.md). Publication requires all candidate gates. Recreate from the validated image to update Tor; changing torrc alone does not upgrade the binary.
 
+> 📦 Stable and edge prefer signed Alpine BusyBox packages. A [reviewed exception](build/busybox/README.md) covers specific delayed package revisions. The same security minimum and image scans apply to both paths.
+
 ## Scope
 
 This policy covers the **Tor Guard Relay** Docker image, scripts, and workflows in this repository.

@@ -1,0 +1,11 @@
+{
+  "version": "1.38.0-r13",
+  "aports_commit": "4d62dac8d4f41291a4424ce7bc29773a53d72336",
+  "recipe_sha256": "99965a119b59f121363e6917f88ccc3a33c7f8be1a99d010fb4f93eef508a8b3",
+  "source_sha256": "34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2",
+  "approved_from": {
+    "aarch64": [
+      "1.38.0-r9"
+    ]
+  }
+}

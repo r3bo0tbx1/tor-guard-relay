@@ -27,7 +27,7 @@ jobs:
           dockerfile: Dockerfile.edge
           failure-threshold: error
       - name: 🧰 Install validators
-        run: sudo apt-get update && sudo apt-get install -y shellcheck python3-yaml age
+        run: sh scripts/testing/install-validators.sh source
       - name: 🔍 Source checks and regression tests
         run: |
           python3 scripts/release/check-versions.py
@@ -36,7 +36,7 @@ jobs:
           python3 scripts/testing/check-docs.py
           version=$(python3 scripts/release/check-versions.py --print-version)
           python3 scripts/release/render-release-notes.py --root . --version "$version" --output "$RUNNER_TEMP/release-notes.md"
-          shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
+          shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh build/busybox/*.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
           python3 -m unittest discover -s tests -v
       - name: 🧰 Install verified registry client
         run: python3 scripts/release/install-regctl.py
@@ -90,8 +90,8 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: test "$(docker version --format '{{.Server.Arch}}')" = "$EXPECTED_ARCH"
-      - name: 🏗️ Prepare image builder
-        uses: docker/setup-buildx-action@v4.4.1
+      - name: 🏗️ Verify the runner's built-in Docker builder
+        run: docker buildx inspect default --bootstrap
       - name: 🏷️ Read the managed source version
         id: version
         run: echo "version=$(python3 scripts/release/check-versions.py --print-version)" >> "$GITHUB_OUTPUT"
@@ -101,6 +101,8 @@ jobs:
           context: .
           file: ${{ matrix.variant == 'edge' && 'Dockerfile.edge' || 'Dockerfile' }}
           platforms: linux/${{ matrix.arch }}
+          builder: default
+          provenance: false
           load: true
           push: false
           tags: relay-test:local
@@ -116,7 +118,7 @@ jobs:
       - name: 🔐 Rehearse encrypted recovery
         if: matrix.variant == 'stable' && matrix.arch == 'amd64'
         run: |
-          sudo apt-get update && sudo apt-get install -y age
+          sh scripts/testing/install-validators.sh recovery
           python3 scripts/testing/recovery-rehearsal.py --image relay-test:local --bind-parent "$RUNNER_TEMP"
       - name: 🛡️ Scan candidate vulnerabilities and secrets
         uses: aquasecurity/trivy-action@v0.36.0
@@ -125,6 +127,7 @@ jobs:
           version: v0.77.0
           format: json
           output: trivy.json
+          timeout: 12m
           scanners: vuln,secret
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           ignore-unfixed: false
@@ -164,6 +167,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         check: ['🏗️ Build Docker Image', '🧪 Integration Tests', '🛡️ Security Scan']
     steps:
@@ -172,8 +176,10 @@ jobs:
           SOURCE_RESULT: ${{ needs.source.result }}
           IMAGE_RESULT: ${{ needs.image.result }}
         run: |
-          test "$SOURCE_RESULT" = success
-          test "$IMAGE_RESULT" = success
+          if [ "$SOURCE_RESULT" != success ] || [ "$IMAGE_RESULT" != success ]; then
+            echo "::error::Required checks blocked (source=$SOURCE_RESULT, images=$IMAGE_RESULT). Inspect the failed source or native image job above."
+            exit 1
+          fi
       - name: 📋 Record workflow outcome
         if: always()
         env:

@@ -1,5 +1,6 @@
 """Verify rebuild cleanup preserves pull graphs and fails closed on ambiguity."""
 import copy
+import hashlib
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import importlib.util
@@ -33,6 +34,57 @@ NOW = datetime(2026, 10, 10, tzinfo=timezone.utc)
 REGISTRY = 'ghcr.io/fixture/onion-relay'
 POLICY = {'keep_builds': 2, 'grace_days': 7, 'deployment_review_complete': False,
           'deployment_reviewed_at': None, 'protected_digests': [], 'protected_image_ids': []}
+
+
+class RetentionClientTests(unittest.TestCase):
+    def setUp(self):
+        self.client = rebuild.RetentionClient()
+        self.body = b'{"schemaVersion":2}\n'
+        self.digest = 'sha256:' + hashlib.sha256(self.body).hexdigest()
+        self.hub = 'fixture/onion-relay@' + self.digest
+
+    def seed(self):
+        with mock.patch.object(sp, 'check_output', return_value=self.body):
+            return self.client.manifest('ghcr.io/' + self.hub)
+
+    def test_shared_bytes_still_require_live_head_on_every_read(self):
+        manifest = self.seed()
+        manifest.clear()
+        with mock.patch.object(sp, 'check_output', return_value=self.digest) as check:
+            for _ in range(2):
+                self.assertEqual(self.client.manifest(self.hub), {'schemaVersion': 2})
+            self.assertEqual(check.call_count, 2)
+            for call in check.call_args_list:
+                self.assertEqual(call.args[0][1:], ['manifest', 'head', self.hub])
+
+    def test_wrong_bytes_or_head_fail_closed(self):
+        with mock.patch.object(sp, 'check_output', return_value=self.body.rstrip()):
+            with self.assertRaisesRegex(ValueError, 'manifest bytes'):
+                self.client.manifest(self.hub)
+        self.seed()
+        with mock.patch.object(sp, 'check_output', return_value=digest('wrong')):
+            with self.assertRaisesRegex(ValueError, 'different manifest'):
+                self.client.manifest(self.hub)
+
+    def test_cached_manifest_cannot_mask_auth_or_quota_errors(self):
+        self.seed()
+        for status in (401, 403, 429, 503):
+            error = sp.CalledProcessError(1, 'regctl', stderr=f'http {status}')
+            with mock.patch.object(sp, 'check_output', side_effect=error) as check:
+                with self.assertRaises(sp.CalledProcessError):
+                    self.client.manifest(self.hub)
+                check.assert_called_once()
+
+    def test_head_404_requires_explicit_missing_manifest_response(self):
+        self.seed()
+        head = sp.CalledProcessError(1, 'regctl', stderr='http 404')
+        for body, missing in ((b'http 404', False), (b'http 404 MANIFEST_UNKNOWN', True)):
+            get = sp.CalledProcessError(1, 'regctl', stderr=body)
+            with mock.patch.object(sp, 'check_output', side_effect=[head, get]) as check:
+                with self.assertRaises(sp.CalledProcessError) as caught:
+                    self.client.manifest(self.hub)
+                self.assertEqual(check.call_count, 2)
+                self.assertEqual(rebuild.missing(caught.exception), missing)
 
 
 class Builds(RegistryFixture):
@@ -298,7 +350,7 @@ class RebuildTests(unittest.TestCase):
             (work / 'catalog.json').write_text(json.dumps(self.fixture.catalog))
             arguments = ['retention', '--owner', 'fixture', '--policy', str(work / 'policy.json'),
                          '--catalog', str(work / 'catalog.json'), '--output', str(work / 'result.json'), '--apply']
-            with mock.patch.object(sys, 'argv', arguments), mock.patch.object(rebuild, 'Client') as client:
+            with mock.patch.object(sys, 'argv', arguments), mock.patch.object(rebuild, 'RetentionClient') as client:
                 with self.assertRaisesRegex(ValueError, 'coverage'):
                     rebuild.main()
                 client.assert_not_called()
@@ -307,8 +359,6 @@ class RebuildTests(unittest.TestCase):
         report = self.plan()
         manifest = next(value for value in report['protected']['manifests'].values() if value.get('config'))
         manifest['layers'] = [{'digest': digest('missing-layer')}]
-        # Make the immutable manifest agree with the preview; it is the missing
-        # blob, rather than a changed manifest, which must stop the operation.
         key = next(key for key, value in report['protected']['manifests'].items() if value is manifest)
         self.fixture.manifests[key] = copy.deepcopy(manifest)
         original = self.fixture.run

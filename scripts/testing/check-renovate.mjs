@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Exercise Renovate itself: rule order and advisory overrides matter as much as schema validity.
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -36,7 +35,6 @@ const requireRenovate = createRequire(path.resolve(renovateRoot, 'package.json')
 const semver = requireRenovate('semver');
 const luxonPackage = requireRenovate.resolve('luxon/package.json');
 const luxon = await readJson(luxonPackage);
-// Renovate imports the ESM clock; Luxon's CommonJS clock is a separate instance.
 const { Settings } = await import(pathToFileURL(path.resolve(path.dirname(luxonPackage), luxon.exports['.'].import)).href);
 
 const raw = await readJson(path.join(root, '.github/renovate.json'));
@@ -53,7 +51,6 @@ const input = (name, current, updateType = 'patch', depType = 'indirect') => ({
   packageFile: 'build/lyrebird/go.mod', depName: name, packageName: name,
   depType, currentValue: current, currentVersion: current, updateType,
 });
-// Renovate reapplies rules after current-version resolution and update classification.
 const evaluate = async (dependency, extraRules = []) => {
   let result = { ...dependency, packageRules: [...config.packageRules, ...extraRules] };
   for (const stage of ['pre-lookup', 'current-version', 'update-type']) {
@@ -130,6 +127,19 @@ for (const dep of [
 }
 checked('Go security tooling and Alpine updates retain their existing immediate eligibility');
 
+const alpineInput = {
+  ...config, datasource: 'docker', depName: 'alpine', packageName: 'alpine', updateType: 'patch',
+};
+for (const packageFile of ['Dockerfile', 'Dockerfile.edge']) {
+  const rule = await evaluate({ ...alpineInput, manager: 'dockerfile', packageFile });
+  assert.equal(rule.pinDigests === true, packageFile === 'Dockerfile', packageFile);
+}
+for (const packageFile of ['CHANGELOG.md', 'docs/releases/v2.2.0.md', 'README.md']) {
+  const rule = await evaluate({ ...alpineInput, manager: 'custom.regex', packageFile });
+  assert.equal(rule.enabled !== false, packageFile === 'README.md', packageFile);
+}
+checked('Stable Alpine pins include the digest and the package rules exclude published history');
+
 const boundaries = [
   ['github.com/pion/webrtc/v4', 'v4.2.20', 'v4.2.23'],
   ['github.com/pion/ice/v4', 'v4.4.2', 'v4.4.7'],
@@ -164,7 +174,6 @@ const directMajor = await evaluate(input('example.com/direct', 'v1.0.0', 'major'
 assert.notEqual(directMajor.enabled, false);
 checked('Direct major updates are still available for separate review');
 
-// OSV's real adapter generates its advisory constraint after repository rules.
 const osv = new Vulnerabilities(undefined);
 for (const [name, current, fixed] of [
   boundaries[0], ['github.com/pion/rtp', 'v1.10.5', 'v2.0.0'],
@@ -186,7 +195,6 @@ for (const [name, current, fixed] of [
   checked(`${name}: OSV fix crosses routine restrictions and requires review`);
 }
 
-// GitHub advisories carry vulnerabilityFixVersion, rather than OSV's allowedVersions.
 for (const [name, current, fixed] of [
   boundaries[0], ['github.com/pion/rtp', 'v1.10.5', 'v2.0.0'],
 ]) {
@@ -249,7 +257,6 @@ try {
         assert.equal(rule.groupSingleUpdates, true);
         assert.equal(rule.automerge, false);
         updated = await doAutoReplace({ ...config, ...manager, ...extracted, ...dep,
-          // Renovate's update worker uses the internal, unprefixed manager name.
           manager: 'regex', packageFile: file, depIndex, newValue: nextAlpine }, updated, false);
         assert.equal(typeof updated, 'string', `${file}: Renovate must produce a real replacement`);
       }

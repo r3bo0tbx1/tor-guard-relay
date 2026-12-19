@@ -76,6 +76,19 @@
       "description": "Update the stable base, OCI label and current examples together; preserve historical release records"
     },
     {
+      "description": "Keep the stable Alpine tag paired with its multi-platform digest",
+      "matchManagers": ["dockerfile"],
+      "matchFileNames": ["Dockerfile"],
+      "matchPackageNames": ["alpine"],
+      "pinDigests": true
+    },
+    {
+      "description": "Never rewrite Alpine versions in published history",
+      "matchFileNames": ["CHANGELOG.md", "docs/releases/**"],
+      "matchPackageNames": ["alpine"],
+      "enabled": false
+    },
+    {
       "matchManagers": ["dockerfile"],
       "matchPackageNames": ["!alpine"],
       "groupName": "🐳 Other Docker Images",

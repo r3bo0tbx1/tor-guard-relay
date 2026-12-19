@@ -84,13 +84,13 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
           POLICY_SHA: ${{ needs.source.outputs.policy_sha }}
         run: python3 scripts/release/prepare-source.py --source "$SOURCE_SHA" --policy "$POLICY_SHA"
-      - run: sudo apt-get update && sudo apt-get install -y age shellcheck
+      - name: 🧰 Install validators
+        run: sh .release-policy/scripts/testing/install-validators.sh source
       - name: 🔍 Validate selected release source
         working-directory: .release-source
         run: |
@@ -99,6 +99,7 @@ jobs:
           python3 scripts/testing/check-docs.py
           python3 scripts/testing/check-templates.py
           shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
+          if [ -d build/busybox ]; then shellcheck -S warning -x build/busybox/*.sh; fi
           python3 -m unittest discover -s tests -v
 
       - name: 📝 Check release-note links before candidate builds
@@ -142,7 +143,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -152,8 +152,8 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: test "$(docker version --format '{{.Server.Arch}}')" = "$EXPECTED_ARCH"
-      - name: 🏗️ Prepare image builder
-        uses: docker/setup-buildx-action@v4.4.1
+      - name: 🏗️ Verify the runner's built-in Docker builder
+        run: docker buildx inspect default --bootstrap
       - name: 🔍 Validate source and templates
         working-directory: .release-source
         run: |
@@ -165,6 +165,8 @@ jobs:
           context: .release-source
           file: ${{ matrix.variant == 'edge' && '.release-source/Dockerfile.edge' || '.release-source/Dockerfile' }}
           platforms: linux/${{ matrix.arch }}
+          builder: default
+          provenance: false
           load: true
           push: false
           tags: relay-candidate:${{ matrix.variant }}-${{ matrix.arch }}
@@ -184,7 +186,7 @@ jobs:
       - name: 🔐 Rehearse encrypted recovery with both storage layouts
         if: matrix.variant == 'stable' && matrix.arch == 'amd64'
         run: |
-          sudo apt-get update && sudo apt-get install -y age
+          sh .release-policy/scripts/testing/install-validators.sh recovery
           python3 .release-source/scripts/testing/recovery-rehearsal.py --image relay-candidate:stable-amd64 --bind-parent "$RUNNER_TEMP"
       - name: ✨ Scan exact candidate
         uses: aquasecurity/trivy-action@v0.36.0
@@ -193,6 +195,7 @@ jobs:
           version: v0.77.0
           format: json
           output: trivy.json
+          timeout: 12m
           scanners: vuln,secret
           severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           ignore-unfixed: false
@@ -279,8 +282,6 @@ jobs:
         with:
           pattern: candidate-*
           path: candidates
-      - name: 🏗️ Prepare image builder
-        uses: docker/setup-buildx-action@v4.4.1
       - name: 🔑 Authenticate Docker Hub
         uses: docker/login-action@v4.8.0
         with:
@@ -347,7 +348,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      # Execute the helper from trusted main before touching selected tag code.
       - name: 🛡️ Verify reviewed ancestry and prepare immutable worktrees
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}

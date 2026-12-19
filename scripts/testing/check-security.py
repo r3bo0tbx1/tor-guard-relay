@@ -26,14 +26,11 @@ def append_summary(destination, report, assessment, image):
     if assessment['high_critical']:
         lines += ['| Advisory | Package | Installed | Fixed version(s) | Severity |',
                   '| --- | --- | --- | --- | --- |']
-        for result in report['Results']:
-            for finding in result.get('Vulnerabilities') or []:
-                if finding['Severity'] not in ('HIGH', 'CRITICAL'):
-                    continue
-                values = [finding['VulnerabilityID'], finding.get('PkgName', 'unknown'),
-                          finding.get('InstalledVersion', 'unknown'),
-                          finding.get('FixedVersion') or 'No fix reported', finding['Severity']]
-                lines.append('| ' + ' | '.join(cell(value) for value in values) + ' |')
+        for finding in assessment['blocking_packages']:
+            values = [finding['VulnerabilityID'], finding['PkgName'] or 'unknown',
+                      finding['InstalledVersion'] or 'unknown', finding['FixedVersion'] or 'No fix reported',
+                      finding['Severity']]
+            lines.append('| ' + ' | '.join(cell(value) for value in values) + ' |')
         lines.append('')
     if not assessment['passed']:
         lines += ['Merging source into main does not replace published images. Publish a reviewed release after all candidate gates pass, verify the registry digests, and rescan those digests. Findings without a fix require exposure assessment and mitigation.', '']
