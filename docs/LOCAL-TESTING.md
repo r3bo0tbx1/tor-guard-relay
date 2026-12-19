@@ -28,13 +28,14 @@ For short emulated checks on Docker Desktop, finish WSL commands before register
 From the repository root with Docker running, use this quick check when Alpine cannot satisfy the BusyBox requirements.
 
 ```sh
+python3 scripts/testing/check-busybox.py --watch
 python3 scripts/testing/check-busybox.py
 ```
 
-The check reads the stable and edge Dockerfiles, uses each ARM64 base image’s repository list and signing keys, and downloads the required packages into a temporary build stage. It runs on an AMD64 machine without QEMU. Add `--arch amd64` to check AMD64 separately.
+Use `--watch` for the [reviewed fallback decision](../build/busybox/README.md). Omit it for a strict check of Alpine alone. The check reads the stable and edge Dockerfiles, uses each ARM64 base image’s repository list and signing keys, and downloads the required packages into a temporary build stage. It runs on an AMD64 machine without QEMU. Add `--arch amd64` to check AMD64 separately.
 
 - **Both pass** — rerun the failed jobs on the PR. Native image validation and security scans must still pass.
-- **`breaks: world` with an older BusyBox revision** — wait for Alpine to publish the required packages for that architecture.
+- **`breaks: world` with an older BusyBox revision** — inspect the watch report. Only an explicitly approved revision may use the source build. Otherwise wait for Alpine or review a new exception.
 - **Registry, signature or download failure** — availability is unknown. Resolve the error and repeat the check.
 
 ### 🍓 ARM64 without a Raspberry Pi

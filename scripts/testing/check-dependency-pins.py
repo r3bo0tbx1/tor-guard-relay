@@ -22,7 +22,7 @@ def inspect_pins(root):
         if not builder:
             raise ValueError(f'{name}: pinned native Go builder missing')
         builders.append(builder[1])
-        bases = re.findall(r'^FROM (alpine:\S+)(?: AS tor-builder)?$', text, re.M)
+        bases = re.findall(r'^FROM (alpine:\S+)(?: AS (?:tor-builder|build-tools))?$', text, re.M)
         if len(bases) != 2 or len(set(bases)) != 1:
             raise ValueError(f'{name}: Tor builder and runtime Alpine bases differ')
         if ('COPY build/tor/ /build/tor/' not in text or 'RUN sh /build/tor/build.sh' not in text

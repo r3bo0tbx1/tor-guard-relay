@@ -14,11 +14,24 @@ RUN sha256sum go.mod > /tmp/go.mod.sha256 \
  && sha256sum -c /tmp/go.mod.sha256 \
  && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /usr/bin/lyrebird ./cmd/lyrebird
 
-FROM alpine:edge AS tor-builder
+FROM alpine:edge AS build-tools
 RUN sed -i 's/http:/https:/g' /etc/apk/repositories \
  && apk upgrade --no-cache \
  && apk add --no-cache alpine-sdk python3 gnupg libcap-dev libevent-dev libseccomp-dev openssl-dev xz-dev zlib-dev zstd-dev \
  && adduser -D -G abuild build
+
+FROM build-tools AS busybox-builder
+COPY build/busybox/ /build/busybox/
+WORKDIR /home/build
+RUN apk update && apk upgrade
+USER build
+RUN python3 /build/busybox/source.py
+USER root
+RUN if [ -f source/version ]; then apk add --no-cache perl linux-headers utmps-dev utmps-static zip; fi
+USER build
+RUN --network=none sh /build/busybox/build.sh
+
+FROM build-tools AS tor-builder
 COPY build/tor/ /build/tor/
 USER build
 RUN sh /build/tor/build.sh
@@ -48,10 +61,13 @@ LABEL maintainer="rE-Bo0t.bx1 <r3bo0tbx1@brokenbotnet.com>" \
 
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
-# CVE-2026-124747: reject stale architecture indexes before installing Tor.
-RUN sed -i 's/http:/https:/g' /etc/apk/repositories \
- && apk upgrade --no-cache \
- && apk add --no-cache 'busybox>=1.38.0-r12' 'busybox-binsh>=1.38.0-r12' 'ssl_client>=1.38.0-r12'
+# Prefer signed Alpine packages. Only a reviewed stale revision can use the offline build.
+RUN --mount=type=bind,from=busybox-builder,source=/home/build/output,target=/tmp/busybox-package \
+    --mount=type=bind,source=build/busybox/install.sh,target=/tmp/install-busybox.sh \
+    sed -i 's/http:/https:/g' /etc/apk/repositories \
+ && apk update && apk upgrade \
+ && sh /tmp/install-busybox.sh 'busybox>=1.38.0-r13' 'busybox-binsh>=1.38.0-r13' 'ssl_client>=1.38.0-r13' \
+ && rm -rf /var/cache/apk/*
 
 COPY --from=tor-builder /home/build/output/ /tmp/tor-package/
 RUN set -eux \

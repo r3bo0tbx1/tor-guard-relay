@@ -2,6 +2,7 @@
 """Check component floors with the policy's pinned, native Go inspector."""
 import importlib.util
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,34 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
 pins = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pins)
+spec = importlib.util.spec_from_file_location('busybox_source', ROOT / 'build/busybox/source.py')
+busybox = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(busybox)
+
+
+def check_busybox(database, arch, manifest, world):
+    installed = busybox.packages(database)
+    lock = busybox.lock()
+    target = {'amd64': 'x86_64', 'arm64': 'aarch64'}[arch]
+    if busybox.select(lock, target, installed) is not None:
+        raise ValueError('BusyBox runtime below minimum')
+    release = installed['busybox']
+    local = set(re.findall(r'(?m)^(busybox|busybox-binsh|ssl_client)><', world))
+    if not manifest:
+        if local:
+            raise ValueError('Local BusyBox packages missing corresponding source')
+        return {'version': release, 'provider': 'alpine'}
+    if local != set(busybox.PACKAGES) or release != lock['version'] or not lock['approved_from'].get(target):
+        raise ValueError('Unexpected BusyBox source build')
+    checksums = {name: digest for digest, name in (row.split() for row in manifest.splitlines())}
+    expected = {'aports.tar.gz': lock['recipe_sha256'],
+                'busybox-' + release.split('-')[0] + '.tar.bz2': lock['source_sha256']}
+    for name in ('source.py', 'build.sh', 'install.sh', 'source.json'):
+        expected[name] = hashlib.sha256((ROOT / 'build/busybox' / name).read_bytes()).hexdigest()
+    if checksums != expected:
+        raise ValueError('BusyBox source bundle differs from reviewed inputs')
+    return {'version': release, 'provider': 'source', 'aports_commit': lock['aports_commit'],
+            'sha256': checksums}
 
 
 def check_tor_version(output, minimum):
@@ -111,13 +140,18 @@ def main():
     expected_source = json.loads((ROOT / 'build/tor/source.json').read_text(encoding='utf-8'))
     check_tor_source(tor, source, expected_source)
     packages = run(cli, *command, '--entrypoint', 'cat', image, '/lib/apk/db/installed').decode()
+    bundle = run(cli, *command, '--entrypoint', 'sh', image, '-ec',
+                 'if [ -d /usr/share/busybox-source ]; then cd /usr/share/busybox-source; '
+                 'test -s LICENSE; sha256sum aports.tar.gz busybox-*.tar.bz2 source.py build.sh install.sh source.json; fi')
+    world = run(cli, *command, '--entrypoint', 'cat', image, '/etc/apk/world').decode()
+    busybox_info = check_busybox(packages, arch, bundle.decode(), world)
     openssl = re.search(r'(?m)^P:libssl3\nV:([^\n]+)', packages)[1]
     assert tuple(map(int, re.match(r'(\d+)\.(\d+)\.(\d+)', openssl).groups())) >= (3, 5, 9), openssl
     binary = run(cli, *command, '--entrypoint', 'cat', image, '/usr/bin/lyrebird')
     build_info = inspect_transport(cli, binary)
     match = re.search(r'github.com/pion/stun/v3\s+v(\d+)\.(\d+)\.(\d+)', build_info)
     assert match and tuple(map(int, match.groups())) >= (3, 1, 5), 'STUN floor failed'
-    print(json.dumps({'tor': tor.strip(), 'tor_source': source, 'openssl': openssl, 'stun': '.'.join(match.groups())}))
+    print(json.dumps({'tor': tor.strip(), 'tor_source': source, 'openssl': openssl, 'busybox': busybox_info, 'stun': '.'.join(match.groups())}))
 
 
 if __name__ == '__main__':

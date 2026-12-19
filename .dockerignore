@@ -10,9 +10,9 @@ tor-data/
 tor-logs/
 *.age
 *.age.part
-__pycache__/
+**/__pycache__/
 node_modules/
-*.pyc
+**/*.pyc
 *.md
 CHANGELOG.md
 CONTRIBUTING.md
@@ -38,3 +38,8 @@ config/
 !docker-entrypoint.sh
 !healthcheck.sh
 !build/tor/source.json
+build/busybox/*
+!build/busybox/source.json
+!build/busybox/source.py
+!build/busybox/build.sh
+!build/busybox/install.sh

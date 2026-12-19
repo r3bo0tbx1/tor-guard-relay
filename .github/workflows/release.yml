@@ -100,6 +100,7 @@ jobs:
           python3 scripts/testing/check-docs.py
           python3 scripts/testing/check-templates.py
           shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
+          if [ -d build/busybox ]; then shellcheck -S warning -x build/busybox/*.sh; fi
           python3 -m unittest discover -s tests -v
 
       - name: 📝 Check release-note links before candidate builds

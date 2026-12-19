@@ -112,7 +112,7 @@ class DependencyPinTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 runtime = (ROOT / filename).read_text().rsplit('\nFROM ', 1)[1]
                 for package in ('busybox', 'busybox-binsh', 'ssl_client'):
-                    self.assertIn(f"'{package}>=1.38.0-r12'", runtime)
+                    self.assertIn(f"'{package}>=1.38.0-r13'", runtime)
 
     def test_mismatched_source_builder_or_missing_source_install_is_rejected(self):
         spec = importlib.util.spec_from_file_location('pins', ROOT / 'scripts/testing/check-dependency-pins.py')
@@ -127,7 +127,7 @@ class DependencyPinTests(unittest.TestCase):
                 edge = root / 'Dockerfile.edge'
                 text = edge.read_text()
                 if change == 'base':
-                    text = text.replace('FROM alpine:edge AS tor-builder', 'FROM alpine:3.24.3 AS tor-builder')
+                    text = text.replace('FROM alpine:edge AS build-tools', 'FROM alpine:3.24.3 AS build-tools')
                 elif change == 'package':
                     text = text.replace('apk add --no-cache /tmp/tor-package/tor-*.apk', 'apk add --no-cache tor')
                 else:

@@ -178,6 +178,9 @@ jobs:
         run: python3 scripts/testing/check-dependency-pins.py
       - name: 🛡️ Check current source and independently maintained Go graph
         run: python3 scripts/testing/check-go-vulns.py --arch ${{ matrix.arch }} --output govulncheck.json
+      - name: 📦 Check signed Alpine BusyBox availability
+        if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        run: python3 scripts/testing/check-busybox.py --watch --arch ${{ matrix.arch }}
       - name: 📎 Retain source assessment
         if: always()
         uses: actions/upload-artifact@v7.0.2
