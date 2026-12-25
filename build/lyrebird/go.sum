@@ -81,6 +81,7 @@ github.com/dchest/siphash v1.2.3/go.mod h1:0NvQU092bT0ipiFN++/rXm69QG9tVxLAlQHIX
 github.com/emmansun/gmsm v0.45.5 h1:Y7sM6hcQgppGKNvWGHcGXPI0xKxU98ktxvPJ7h6XSRc=
 github.com/emmansun/gmsm v0.45.5/go.mod h1:1wuVNp9NKEbJxv9bwHFgQdhv62ztAnUIiDqR8uvMau4=
 github.com/emmansun/gmsm v0.45.6/go.mod h1:RELcL7LmzTTxGjfp3+L7YBAUSdqpm512ameRBzJhD2k=
+github.com/emmansun/gmsm v0.45.7/go.mod h1:9eVFmkQ4KZv2xlReaZ5M3LHo7f28nkS5vH5OrwUnSN0=
 github.com/golang/mock v1.6.0 h1:ErTB+efbowRARo13NNdxyJji2egdxLGQhRaY+DUumQc=
 github.com/golang/mock v1.6.0/go.mod h1:p6yTPP+5HYm5mzsMV8JkE6ZKdX+/wYM6Hr+LicevLPs=
 github.com/google/gopacket v1.1.19 h1:ves8RnFZPGiFnTS0uPQStjwru6uO6h+nlr9j6fL7kF8=
@@ -198,6 +199,7 @@ github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
 github.com/xtaci/kcp-go/v5 v5.7.12 h1:IFpYMV50bC9ek7rMqhm6XCA/6Xb610CCEpsSe+LR/pE=
 github.com/xtaci/kcp-go/v5 v5.7.12/go.mod h1:NohtyW0xWfIfbsNHvBuBuwikF+GTUm5d0Z8P//Hzysc=
+github.com/xtaci/kcp-go/v5 v5.7.13/go.mod h1:/XxB444Ba9+brkNPmxpIbVCDscXoG1cebaeR6eqWC74=
 github.com/xtaci/lossyconn v1.1.1 h1:VpQcz358ck3I51bmgmT6d8RO55yDJm4tj60YycbB0ew=
 github.com/xtaci/lossyconn v1.1.1/go.mod h1:HpMP7DB2CyokmAh4lp0EQnnWhmycP/TvwBGzvuie+H0=
 github.com/xtaci/smux v1.5.63 h1:8cNmpUGXZ2KLEYhmg6ekWDvJGR0WVaqFWfL2fpJc/+U=
