@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -26,6 +26,7 @@ const { filterVersions } = await load('workers/repository/process/lookup/filter.
 const { applyVulnerabilityFixFilter } = await load('workers/repository/process/lookup/vulnerability.js');
 const { Vulnerabilities } = await load('workers/repository/process/vulnerabilities.js');
 const { extractPackageFile } = await load('modules/manager/custom/regex/index.js');
+const { CustomDatasource } = await load('modules/datasource/custom/index.js');
 const { extractPackageFile: extractDockerfile } = await load('modules/manager/dockerfile/index.js');
 const { getMatchingFiles } = await load('workers/repository/extract/file-match.js');
 const { flattenUpdates } = await load('workers/repository/updates/flatten.js');
@@ -237,9 +238,50 @@ const nextAlpine = alpineVersion.replace(/\d+$/, patch => Number(patch) + 1);
 const trackedFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'],
   { encoding: 'utf8' }).trim().split('\n');
 const covered = new Set();
-const alpineScratch = await mkdtemp(path.join(tmpdir(), 'relay-renovate-alpine-'));
-GlobalConfig.set({ localDir: alpineScratch });
+const scratch = await mkdtemp(path.join(tmpdir(), 'relay-renovate-'));
+GlobalConfig.set({ localDir: scratch });
 try {
+  const registryFile = 'build/registry-tools.json';
+  const registryText = await readFile(registryFile, 'utf8');
+  const pin = JSON.parse(registryText);
+  const manager = raw.customManagers.find(m => m.depNameTemplate === 'regclient/regclient');
+  assert.deepEqual(getMatchingFiles(manager, trackedFiles), [registryFile]);
+  const registry = extractPackageFile(registryText, registryFile, manager);
+  assert.equal(registry.deps.length, 1);
+  const [regctl] = registry.deps;
+  assert.equal(regctl.currentValue, pin.regctl);
+  assert.equal(regctl.currentDigest, pin['linux-amd64-sha256']);
+  const next = 'v' + semver.inc(pin.regctl, 'patch');
+  const hash = 'b'.repeat(64);
+  const asset = { name: 'regctl-linux-amd64', state: 'uploaded', digest: 'sha256:' + hash };
+  const release = { tag_name: next, draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z' };
+  await writeFile(path.join(scratch, 'releases.json'), JSON.stringify([
+    { ...release, assets: [{ ...asset, name: 'regctl-linux-arm64' }, asset] },
+    { ...release, draft: true, assets: [asset] },
+    { ...release, prerelease: true, assets: [asset] },
+    { ...release, assets: [{ ...asset, name: 'regctl-linux-arm64' }] },
+    { ...release, assets: [{ ...asset, digest: null }] },
+    { ...release, assets: [{ ...asset, digest: 'sha256:bad' }] },
+  ]));
+  const result = await new CustomDatasource().getReleases({
+    ...regctl, customDatasources: config.customDatasources, registryUrl: 'file://releases.json',
+  });
+  assert.equal(result.releases.length, 1);
+  const [candidate] = result.releases;
+  assert.equal(candidate.newDigest, hash);
+  const regctlChanges = newDigest => flattenUpdates({ ...config, semanticCommits: 'disabled' }, {
+    regex: [{ ...manager, packageFile: registryFile, deps: [{ ...regctl,
+      updates: [{ updateType: 'patch', newValue: candidate.version, newDigest }] }] }],
+  });
+  for (const stale of [undefined, null, regctl.currentDigest]) {
+    assert.equal((await regctlChanges(stale)).length, 0);
+  }
+  const [update] = await regctlChanges(candidate.newDigest);
+  assert.equal(update.automerge, false);
+  const replaced = await doAutoReplace(update, registryText, false);
+  assert.deepEqual(JSON.parse(replaced), { ...pin, regctl: next, 'linux-amd64-sha256': hash });
+  checked('regctl updates pair a stable release with its Linux AMD64 asset checksum');
+
   const dockerDeps = extractDockerfile(dockerfile, 'Dockerfile', config.dockerfile).deps;
   const stages = dockerDeps.filter(dep => dep.depName === 'alpine');
   assert.deepEqual(stages.map(dep => dep.depType), ['stage', 'final']);
@@ -311,7 +353,7 @@ try {
     }
   }
 } finally {
-  await rm(alpineScratch, { recursive: true, force: true });
+  await rm(scratch, { recursive: true, force: true });
 }
 assert(covered.has('README.md') && covered.has('SECURITY.md') && covered.has('Dockerfile'));
 checked(`Alpine base metadata and ${covered.size - 1} current files share reviewed, working replacements`);
