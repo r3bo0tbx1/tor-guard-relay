@@ -89,7 +89,7 @@ Retain the full upstream test output. A successful kernel preflight alone is ins
 python3 scripts/release/check-versions.py
 python3 scripts/testing/check-templates.py
 python3 scripts/testing/check-docs.py
-shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
+shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh build/busybox/*.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh scripts/testing/validate-renovate.sh
 python3 -m unittest discover -s tests -v
 git diff --check
 ```
@@ -98,18 +98,17 @@ Archive tests require age on PATH. A skipped archive test is not a recovery pass
 
 ### 🧩 Renovate behavior checks
 
-PR/main validation also installs the reviewed Renovate version from `build/security-tools.json` with the latest Node 24 patch. Only RE2's native installation script is rebuilt. To run the same checks with a supported Node 24 runtime:
+From the repository root, use the latest Node 24 patch and npm 11 to run the same validator as PR and main builds.
 
 ```sh
-version=$(python3 -c 'import json; print(json.load(open("build/security-tools.json"))["renovate"])')
-tool_root=$(mktemp -d)
-npm install --prefix "$tool_root" --ignore-scripts --package-lock=false --no-audit --no-fund "renovate@$version"
-npm rebuild --prefix "$tool_root" re2
-node "$tool_root/node_modules/renovate/dist/config-validator.js" --no-global --strict .github/renovate.json
-node scripts/testing/check-renovate.mjs "$tool_root/node_modules/renovate"
+sh scripts/testing/validate-renovate.sh
 ```
 
-Remove the task-owned temporary tool directory when finished. The checker uses Renovate's real presets, rule engine and version/advisory filters; it makes no repository mutations or live advisory queries. Security fixtures ensure routine compatibility limits and indirect-major deferrals do not suppress fix proposals. Reassess the documented limits when changing the source or Snowflake graph. Do not tidy the lock directory without the actual Lyrebird source.
+The script runs `npm ci` in a temporary directory, rebuilds only native RE2 and removes the directory on exit. Both CI runs use the same locked dependency versions. A missing or inconsistent lockfile fails validation.
+
+Renovate's npm manager updates [package.json](../build/renovate/package.json) and [package-lock.json](../build/renovate/package-lock.json) in the same validator PR. Review both files together. If lockfile generation fails, retry the bot update once the required packages are available. Keep the lockfile in place during validation.
+
+The checker uses Renovate's real presets, rule engine and version/advisory filters without live advisory queries. Security fixtures ensure routine compatibility limits and indirect-major deferrals do not suppress fix proposals. Reassess the documented limits when changing the source or Snowflake graph. Do not tidy the lock directory without the actual Lyrebird source.
 
 ## 🏗️ Build and inspect candidates
 

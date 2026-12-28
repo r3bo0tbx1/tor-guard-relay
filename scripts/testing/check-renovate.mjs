@@ -12,8 +12,11 @@ assert(renovateRoot, 'Usage: node scripts/testing/check-renovate.mjs /path/to/no
 const root = process.cwd();
 const readJson = async file => JSON.parse(await readFile(file, 'utf8'));
 const installed = await readJson(path.join(renovateRoot, 'package.json'));
-const tools = await readJson(path.join(root, 'build/security-tools.json'));
-assert.equal(installed.version, tools.renovate, 'Use the reviewed Renovate test version');
+const validatorFile = 'build/renovate/package.json';
+const validatorLock = 'build/renovate/package-lock.json';
+const manifest = await readJson(validatorFile);
+assert.equal(manifest.private, true);
+assert.equal(installed.version, manifest.dependencies.renovate, 'Use the exact locked Renovate version');
 const load = file => import(pathToFileURL(path.resolve(renovateRoot, 'dist', file)).href);
 const { init } = await load('logger/index.js');
 await init();
@@ -26,6 +29,8 @@ const { filterVersions } = await load('workers/repository/process/lookup/filter.
 const { applyVulnerabilityFixFilter } = await load('workers/repository/process/lookup/vulnerability.js');
 const { Vulnerabilities } = await load('workers/repository/process/vulnerabilities.js');
 const { extractPackageFile } = await load('modules/manager/custom/regex/index.js');
+const npm = await load('modules/manager/npm/index.js');
+const { determineLockFileDirs } = await load('modules/manager/npm/post-update/index.js');
 const { CustomDatasource } = await load('modules/datasource/custom/index.js');
 const { extractPackageFile: extractDockerfile } = await load('modules/manager/dockerfile/index.js');
 const { getMatchingFiles } = await load('workers/repository/extract/file-match.js');
@@ -90,10 +95,29 @@ const otherNode = await evaluate({ ...config, ...nodeDependencies[0],
 assert.equal(otherNode.allowedVersions, undefined, 'Do not constrain unrelated Node workflows');
 checked('Validator runtime restriction does not affect unrelated Node dependencies');
 
-const validatorInput = { ...config, manager: 'custom.regex', datasource: 'npm',
-  packageFile: 'build/security-tools.json', depName: 'renovate', packageName: 'renovate',
-  currentValue: tools.renovate, currentVersion: tools.renovate };
+const trackedFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'],
+  { encoding: 'utf8' }).trim().split('\n');
+assert(config.enabledManagers.includes('npm'));
+assert(!raw.customManagers.some(manager => manager.depNameTemplate === 'renovate'));
+assert(getMatchingFiles({ ...config, ...config.npm, manager: 'npm' }, trackedFiles).includes(validatorFile));
+const npmFiles = await npm.extractAllPackageFiles(config, [validatorFile]);
+const dep = npmFiles[0].deps.find(item => item.depName === 'renovate');
+assert.equal(dep.lockedVersion, installed.version);
+assert.equal(npmFiles[0].managerData.npmLock, validatorLock);
+const validatorInput = { ...config, ...dep, manager: 'npm', packageFile: validatorFile,
+  packageName: dep.depName, currentVersion: dep.currentValue };
 const validator = await evaluate({ ...validatorInput, updateType: 'patch' });
+assert.notEqual(validator.enabled, false);
+assert.notEqual(validator.skipArtifactsUpdate, true);
+assert.equal(validator.rangeStrategy, 'pin');
+const upgrade = { ...validator, newValue: semver.inc(installed.version, 'patch') };
+const updatedManifest = npm.updateDependency({ fileContent: await readFile(validatorFile, 'utf8'),
+  packageFile: validatorFile, upgrade });
+assert.equal(JSON.parse(updatedManifest).dependencies.renovate, upgrade.newValue);
+const dirs = determineLockFileDirs({ upgrades: [upgrade],
+  updatedPackageFiles: [{ path: validatorFile, contents: updatedManifest }] }, { npm: npmFiles });
+assert.deepEqual(dirs.npmLockDirs, [validatorLock]);
+checked('The native npm manager updates the exact validator pin and its adjacent lockfile together');
 assert.deepEqual(validator.schedule, ['* 0-3 * * 1']);
 assert.equal(hasValidSchedule(validator.schedule)[0], true);
 assert.equal(validator.updateNotScheduled, true);
@@ -122,7 +146,8 @@ assert.equal(validatorAlert.minimumReleaseAge, '0 days');
 assert.equal(validatorAlert.automerge, false);
 checked('Received validator security alerts bypass routine scheduling and still require review');
 for (const dep of [
-  { ...validatorInput, datasource: 'go', depName: 'golang.org/x/vuln', packageName: 'golang.org/x/vuln' },
+  { ...config, manager: 'custom.regex', packageFile: 'build/security-tools.json',
+    datasource: 'go', depName: 'golang.org/x/vuln', packageName: 'golang.org/x/vuln' },
   { ...config, manager: 'dockerfile', datasource: 'docker', depName: 'alpine', packageName: 'alpine' },
 ]) {
   const result = await evaluate({ ...dep, updateType: 'patch' });
@@ -235,8 +260,6 @@ assert.equal(alpineManagers.length, 2, 'Track current Alpine references and the 
 const dockerfile = await readFile('Dockerfile', 'utf8');
 const alpineVersion = dockerfile.match(/^FROM alpine:(\d+\.\d+\.\d+)/m)[1];
 const nextAlpine = alpineVersion.replace(/\d+$/, patch => Number(patch) + 1);
-const trackedFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard'],
-  { encoding: 'utf8' }).trim().split('\n');
 const covered = new Set();
 const scratch = await mkdtemp(path.join(tmpdir(), 'relay-renovate-'));
 GlobalConfig.set({ localDir: scratch });

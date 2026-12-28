@@ -23,7 +23,7 @@ Use the host [encrypted backup command](BACKUP.md), verify the full archive and 
 
 ### Why does Renovate open another validator PR after I merge one?
 
-Renovate updates an existing open PR for the same dependency and major version. A merged PR is finished; a later version needs a new PR. The version in `build/security-tools.json` pins the validator used by CI, independently of the hosted Renovate bot.
+Renovate updates an existing open PR for the same dependency and major version. Once that PR merges, a later version needs a new PR. The hosted bot updates the CI validator's [exact version](../build/renovate/package.json) and [npm lockfile](../build/renovate/package-lock.json) together. PR and main checks run `npm ci` so a package published between checks cannot silently change the dependency tree.
 
 Routine validator branches can be created on Mondays from 00:00 until 04:00 UTC. Existing open PRs remain eligible for updates and rebases between those windows. This reduces creation churn; it does not impose a strict one-PR-per-week limit if you merge during the window and another release becomes available. Received security alerts bypass the routine schedule and still require review. The rule does not delay Go, Alpine or source-pin updates.
 
