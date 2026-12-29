@@ -42,7 +42,7 @@ jobs:
           python3 scripts/testing/check-docs.py
           version=$(python3 scripts/release/check-versions.py --print-version)
           python3 scripts/release/render-release-notes.py --root . --version "$version" --output "$RUNNER_TEMP/release-notes.md"
-          shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh build/busybox/*.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh
+          shellcheck -S warning -x docker-entrypoint.sh healthcheck.sh lib/*.sh tools/* build/tor/build.sh build/busybox/*.sh scripts/utilities/relay-backup.sh scripts/utilities/relay-inventory.sh scripts/testing/validate-renovate.sh
           python3 -m unittest discover -s tests -v
       - name: 🧰 Install verified registry client
         run: python3 scripts/release/install-regctl.py
@@ -53,17 +53,9 @@ jobs:
         with:
           node-version: '24'
           check-latest: true
-      - name: 🧩 Validate Renovate schema and dependency policy behavior
-        env:
-          npm_config_engine_strict: 'true'
-        run: |
-          set -euo pipefail
-          version=$(python3 -c 'import json; print(json.load(open("build/security-tools.json"))["renovate"])')
-          tool_root="$RUNNER_TEMP/relay-renovate"
-          npm install --prefix "$tool_root" --ignore-scripts --package-lock=false --no-audit --no-fund "renovate@$version"
-          npm rebuild --prefix "$tool_root" re2
-          node "$tool_root/node_modules/renovate/dist/config-validator.js" --no-global --strict .github/renovate.json
-          node scripts/testing/check-renovate.mjs "$tool_root/node_modules/renovate"
+      - name: 🧩 Validate locked Renovate tooling and dependency rules
+        timeout-minutes: 10
+        run: sh scripts/testing/validate-renovate.sh
       - name: 📋 Record workflow outcome
         if: always()
         env:

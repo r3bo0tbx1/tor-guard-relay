@@ -12,7 +12,7 @@
   "rebaseWhen": "behind-base-branch",
   "assignees": ["r3bo0tbx1"],
   "reviewers": ["r3bo0tbx1"],
-  "enabledManagers": ["dockerfile", "github-actions", "gomod", "custom.regex"],
+  "enabledManagers": ["dockerfile", "github-actions", "gomod", "npm", "custom.regex"],
   "customDatasources": {
     "regctl": {
       "defaultRegistryUrlTemplate": "https://api.github.com/repos/regclient/regclient/releases?per_page=10",
@@ -39,13 +39,6 @@
       "matchStrings": ["\"govulncheck\":\\s*\"(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\""],
       "depNameTemplate": "golang.org/x/vuln",
       "datasourceTemplate": "go"
-    },
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^build/security-tools\\.json$/"],
-      "matchStrings": ["\"renovate\":\\s*\"(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)\""],
-      "depNameTemplate": "renovate",
-      "datasourceTemplate": "npm"
     },
     {
       "customType": "regex",
@@ -123,17 +116,21 @@
       "prPriority": 5
     },
     {
-      "description": "Batch routine validator upgrades while keeping an existing PR up to date",
-      "matchManagers": ["custom.regex"],
+      "description": "Update the exact validator dependency and its npm lock together",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["build/renovate/package.json"],
       "matchDatasources": ["npm"],
       "matchPackageNames": ["renovate"],
+      "rangeStrategy": "pin",
+      "prPriority": 5,
       "schedule": ["* 0-3 * * 1"],
       "updateNotScheduled": true,
       "automerge": false
     },
     {
       "description": "Review received validator security alerts without the routine creation window",
-      "matchManagers": ["custom.regex"],
+      "matchManagers": ["npm"],
+      "matchFileNames": ["build/renovate/package.json"],
       "matchDatasources": ["npm"],
       "matchPackageNames": ["renovate"],
       "matchJsonata": ["isVulnerabilityAlert = true"],
