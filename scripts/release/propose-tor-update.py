@@ -2,6 +2,7 @@
 """Prepare and maintain the single reviewed Tor source update PR."""
 import argparse
 import base64
+from datetime import datetime, timezone
 import importlib.util
 import json
 import os
@@ -121,48 +122,63 @@ def bot_email(bot):
     return f'{account["id"]}+{bot}@users.noreply.github.com'
 
 
+def approval_start(pull, head):
+    body = (pull.get('body') or '').splitlines()
+    stamps = [line for line in body if line.startswith('<!-- tor-approval-after:')]
+    if (len(stamps) != 1 or PR_MARKER not in body or f'<!-- tor-source-head:{head} -->' not in body
+            or not re.fullmatch(r'<!-- tor-approval-after:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ -->', stamps[0])):
+        return None
+    return stamps[0].split(':', 1)[1].split()[0]
+
+
+def owner_approved(prefix, pull, head, token):
+    start = approval_start(pull, head)
+    if not start or pull['head']['sha'] != head:
+        return False
+    reactions = api(f"{prefix}/issues/{pull['number']}/reactions?content=%2B1&per_page=100",
+                    paginate=True, token=token)
+    owner = int(os.environ['GITHUB_REPOSITORY_OWNER_ID'])
+    return any(row['content'] == '+1' and (row.get('user') or {}).get('id') == owner
+               and row['created_at'] > start for row in reactions)
+
+
+def checks_pass(repository, number, token):
+    result = github(['pr', 'checks', str(number), '--repo', repository, '--required', '--json', 'bucket'],
+                    token=token, accepted=(0, 1, 8))
+    checks = json.loads(result.stdout) if result.stdout.strip() else []
+    return result.returncode == 0 and bool(checks) and all(check['bucket'] == 'pass' for check in checks)
+
+
+def pending_approval(repository):
+    prefix = f'repos/{repository}'
+    owner = repository.split('/')[0]
+    query = urlencode({'state': 'open', 'head': f'{owner}:{BRANCH}', 'base': 'main', 'per_page': 2})
+    pulls = api(f'{prefix}/pulls?{query}')
+    if len(pulls) != 1:
+        return False
+    pull = pulls[0]
+    token = os.environ['GH_TOKEN']
+    return (pull['head']['repo']['full_name'] == repository and pull['head']['ref'] == BRANCH
+            and pull['user']['type'] == 'Bot'
+            and owner_approved(prefix, pull, pull['head']['sha'], token)
+            and checks_pass(repository, pull['number'], token))
+
+
 def process_review(prefix, repository, pull, head, bot, title, merge_message):
-    if pull['head']['sha'] != head:
-        raise ValueError('The Tor update PR head changed before processing review')
     number = str(pull['number'])
     read_token = os.environ['GH_REVIEW_READ_TOKEN']
     if not read_token:
         raise ValueError('Missing the read-only GitHub token for Tor update review')
-    comments_path = f'{prefix}/issues/{number}/comments'
-    # Earlier review comments explicitly left the squash merge to the owner.
-    marker = f'<!-- tor-source-merge-approval:{head} -->'
-    comments = api(f'{comments_path}?per_page=100', paginate=True, token=read_token)
-    review_comments = [row for row in comments if (row.get('user') or {}).get('login') == bot
-                       and marker in (row.get('body') or '').splitlines()]
-    if len(review_comments) > 1:
-        raise ValueError('Expected one bot review comment for this Tor update revision')
-    if not review_comments:
-        api(comments_path, 'POST', {'body': (
-            f'{marker}\n\n'
-            f'### 🧅 Review Tor update `{head[:12]}`\n\n'
-            'After reviewing the upstream changes and any operator guidance, react 👍 on this comment '
-            'to authorize the squash merge. '
-            'On the next scheduled or manual 🔒🧅 run, I’ll check that this revision passed the required '
-            'checks, tick both boxes, mark the draft ready and squash merge it.'
-        )})
+    if not owner_approved(prefix, pull, head, read_token):
+        print('Waiting for the owner’s 👍 on the current PR description.')
         return
-    comment_id = review_comments[0]['id']
-    reactions = api(f'{prefix}/issues/comments/{comment_id}/reactions?content=%2B1&per_page=100',
-                    paginate=True, token=read_token)
-    owner_id = int(os.environ['GITHUB_REPOSITORY_OWNER_ID'])
-    if not any(reaction['content'] == '+1' and (reaction.get('user') or {}).get('id') == owner_id
-               for reaction in reactions):
-        print('Waiting for the repository owner’s 👍 on the current Tor update revision.')
-        return
-    result = github(['pr', 'checks', number, '--repo', repository, '--required', '--json', 'bucket'],
-                    token=read_token, accepted=(0, 1, 8))
-    checks = json.loads(result.stdout) if result.stdout.strip() else []
-    if result.returncode or not checks or any(check['bucket'] != 'pass' for check in checks):
+    if not checks_pass(repository, number, read_token):
         print('Waiting for every required check to pass on the Tor update PR.')
         return
     pull_path = f'{prefix}/pulls/{number}'
     current = api(pull_path)
     if (current['state'] != 'open' or current['head']['sha'] != head
+            or approval_start(current, head) != approval_start(pull, head)
             or current['user']['login'] != bot or current['base']['ref'] != 'main'
             or f'<!-- tor-source-head:{head} -->' not in (current.get('body') or '').splitlines()
             or PR_MARKER not in (current.get('body') or '').splitlines()):
@@ -177,6 +193,11 @@ def process_review(prefix, repository, pull, head, bot, title, merge_message):
         api(pull_path, 'PATCH', {'body': body})
     if current['draft']:
         github(['pr', 'ready', number, '--repo', repository])
+    if (api(f'{prefix}/git/ref/heads/main')['object']['sha'] != os.environ['GITHUB_SHA']
+            or not owner_approved(prefix, current, head, read_token)
+            or not checks_pass(repository, number, read_token)):
+        print('Main, approval or required checks changed. Leaving the PR open.')
+        return
     result = api(f'{pull_path}/merge', 'PUT', {'sha': head, 'merge_method': 'squash',
                                              'commit_title': title,
                                              'commit_message': f'{merge_message}\n\n{attribution}'})
@@ -220,7 +241,8 @@ def publish(plan, repository, app_slug):
             f'- Approved signing fingerprint: `{proposed["signing_fingerprint"]}`\n'
             f'- [Upstream changelog](https://gitlab.torproject.org/tpo/core/tor/-/blob/tor-{version}/ChangeLog)\n'
             f'- [Verification run](https://github.com/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]})\n\n'
-            'React 👍 on the bot’s merge approval comment for this revision after your upstream review.\n\n'
+            '**Owner approval** · React 👍 on **this PR description** to authorize an automatic squash merge '
+            'after required checks pass. If this revision changed, remove your old 👍 and react again.\n\n'
             + ''.join(f'- [ ] {item}\n' for item in REVIEW_ITEMS))
     changed = parent != base or pending != proposed
     if changed:
@@ -241,11 +263,12 @@ def publish(plan, repository, app_slug):
             f'--force-with-lease={ref}:{head}', f'https://github.com/{repository}.git', f'HEAD:{ref}', env=env)
         head = git('rev-parse', 'HEAD')
     head_marker = f'<!-- tor-source-head:{head} -->'
-    body = head_marker + '\n' + body
+    start = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    body = f'{head_marker}\n<!-- tor-approval-after:{start} -->\n' + body
     if pull is None:
         pull = api(f'{prefix}/pulls', 'POST', {'title': title, 'body': body, 'base': 'main',
                                               'head': BRANCH, 'draft': True})
-    elif (changed or pull['title'] != title
+    elif (changed or not approval_start(pull, head) or pull['title'] != title
           or not {head_marker, version_marker}.issubset((pull.get('body') or '').splitlines())):
         pull = api(f'{prefix}/pulls/{pull["number"]}', 'PATCH', {'title': title, 'body': body})
     owner = repository.split('/')[0]
@@ -260,7 +283,8 @@ def publish(plan, repository, app_slug):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--plan', type=Path, required=True)
+    parser.add_argument('--plan', type=Path)
+    parser.add_argument('--check-approval', action='store_true')
     parser.add_argument('--repository', required=True)
     parser.add_argument('--report', type=Path)
     parser.add_argument('--published-reports', type=Path)
@@ -268,6 +292,12 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9-]+/tor-guard-relay', args.repository):
         parser.error('Expected the tor-guard-relay repository')
+    if args.check_approval:
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('approved=' + str(pending_approval(args.repository)).lower() + '\n')
+        return
+    if not args.plan:
+        parser.error('Expected a proposal plan path')
     if args.app_slug:
         publish(json.loads(args.plan.read_text(encoding='utf-8')), args.repository, args.app_slug)
         return

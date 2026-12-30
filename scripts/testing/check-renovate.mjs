@@ -146,7 +146,7 @@ assert.equal(validatorAlert.minimumReleaseAge, '0 days');
 assert.equal(validatorAlert.automerge, false);
 checked('Received validator security alerts bypass routine scheduling and still require review');
 const validatorText = await readFile(validatorFile, 'utf8');
-for (const [selector, reference] of Object.entries(manifest.overrides.renovate)) {
+for (const [selector, reference] of Object.entries(manifest.overrides?.renovate ?? {})) {
   const name = selector.split('@')[0];
   assert.equal(reference, '$' + name);
   const pin = npmFiles[0].deps.find(item => item.depType === 'dependencies' && item.depName === name);

@@ -20,6 +20,7 @@ on:
       - 'scripts/testing/**'
       - 'scripts/release/update-tor-source.py'
       - 'scripts/release/propose-tor-update.py'
+      - 'scripts/release/cleanup-renovate.py'
       - '.github/renovate.json'
       - '.github/workflows/security.yml'
 permissions:
@@ -155,6 +156,87 @@ jobs:
         run: |
           python3 scripts/release/propose-tor-update.py --repository "$GITHUB_REPOSITORY" \
             --plan "$RUNNER_TEMP/tor-update/plan.json" --app-slug "$APP_SLUG"
+
+  validator-cleanup:
+    name: 🧩 Check obsolete Renovate overrides
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tor_version == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      candidate: ${{ steps.probe.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: 🔎 Check upstream dependencies and regenerate eligible pins
+        id: probe
+        run: python3 scripts/release/cleanup-renovate.py
+      - name: 🛡️ Require a clean audit, compatibility and regression checks
+        if: steps.probe.outputs.candidate != ''
+        run: |
+          set -euo pipefail
+          npm audit --prefix build/renovate --package-lock-only --audit-level=low
+          npm ls --prefix build/renovate --package-lock-only --all > /dev/null
+          sh scripts/testing/validate-renovate.sh
+          sh scripts/testing/install-validators.sh source
+          python3 scripts/release/check-versions.py
+          python3 scripts/testing/check-dependency-pins.py
+          python3 scripts/testing/check-templates.py
+          python3 scripts/testing/check-docs.py
+          python3 -m unittest discover -s tests -q
+          git diff --check
+
+  validator-cleanup-pr:
+    name: 🧹 Propose verified validator cleanup
+    needs: [validator-cleanup, source, published, tor-upstream, tor-update-pr]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.validator-cleanup.result == 'success' && needs.validator-cleanup.outputs.candidate != '' &&
+      needs.source.result == 'success' && needs.published.result == 'success' &&
+      needs.tor-upstream.result == 'success' && needs.tor-update-pr.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: 🔍 Reproduce the tested candidate on a clean runner
+        id: replay
+        run: python3 scripts/release/cleanup-renovate.py
+      - name: 🔐 Verify the tested files match
+        env:
+          EXPECTED: ${{ needs.validator-cleanup.outputs.candidate }}
+          ACTUAL: ${{ steps.replay.outputs.candidate }}
+        run: test -n "$ACTUAL" && test "$ACTUAL" = "$EXPECTED"
+      - name: 🔑 Get a repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.TOR_UPDATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TOR_UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: 📝 Open one review-only cleanup PR
+        env:
+          EXPECTED: ${{ needs.validator-cleanup.outputs.candidate }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_READ_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/cleanup-renovate.py --publish "$EXPECTED"
 
   source:
     name: 🛡️ Go source (${{ matrix.arch }})

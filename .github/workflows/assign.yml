@@ -3,13 +3,15 @@ name: 👤🎟️
 on:
   pull_request:
     types: [opened, reopened, ready_for_review]
+  schedule:
+    - cron: '11,26,41,56 * * * *'
 
 permissions:
   pull-requests: write
 
 jobs:
   assign:
-    if: github.event.pull_request.draft == false
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
       - name: Assign repository owner
@@ -22,3 +24,55 @@ jobs:
               issue_number: context.issue.number,
               assignees: ['r3bo0tbx1']
             });
+
+  approval:
+    name: 👍 Check Tor update approval
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      statuses: read
+    outputs:
+      approved: ${{ steps.review.outputs.approved }}
+    steps:
+      - name: 🔎 Look for the managed draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main \
+            -f "head=$GITHUB_REPOSITORY_OWNER:build/tor-source-update" --jq length)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7.0.1
+        if: steps.draft.outputs.count == '1'
+        with:
+          persist-credentials: false
+      - name: 👍 Check owner reaction and required checks
+        if: steps.draft.outputs.count == '1'
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/propose-tor-update.py --repository "$GITHUB_REPOSITORY" --check-approval
+
+  revalidate:
+    name: 🔒 Revalidate approved Tor source
+    needs: approval
+    if: needs.approval.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+    steps:
+      - name: 🧅 Request a fresh security watch on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          active=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow security.yml --branch main \
+            --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [ "$active" = 0 ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/security.yml/dispatches" -X POST -f ref=main
+          fi
