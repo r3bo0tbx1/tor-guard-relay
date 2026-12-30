@@ -145,6 +145,41 @@ assert.equal(validatorAlert.prCreation, 'immediate');
 assert.equal(validatorAlert.minimumReleaseAge, '0 days');
 assert.equal(validatorAlert.automerge, false);
 checked('Received validator security alerts bypass routine scheduling and still require review');
+const validatorText = await readFile(validatorFile, 'utf8');
+for (const [selector, reference] of Object.entries(manifest.overrides.renovate)) {
+  const name = selector.split('@')[0];
+  assert.equal(reference, '$' + name);
+  const pin = npmFiles[0].deps.find(item => item.depType === 'dependencies' && item.depName === name);
+  assert(pin && !pin.skipReason, `Renovate must track ${name} directly`);
+  assert.equal(pin.lockedVersion, manifest.dependencies[name]);
+  assert.equal(pin.currentValue, pin.lockedVersion);
+  const input = { ...config, ...pin, manager: 'npm', packageFile: validatorFile,
+    packageName: name, currentVersion: pin.currentValue, updateType: 'patch' };
+  const routine = await evaluate(input);
+  assert.notEqual(routine.enabled, false);
+  assert.notEqual(routine.skipArtifactsUpdate, true);
+  assert.equal(routine.rangeStrategy, 'pin');
+  assert.equal(routine.groupSlug, 'renovate-validator-dependencies');
+  assert.deepEqual(routine.schedule, validator.schedule);
+  assert.equal(routine.updateNotScheduled, true);
+  assert.equal(routine.automerge, false);
+  const major = await evaluate({ ...input, updateType: 'major' });
+  assert.notEqual(major.groupSlug, routine.groupSlug);
+  assert.equal(major.automerge, false);
+  const alert = await evaluate({ ...input, isVulnerabilityAlert: true });
+  assert.deepEqual(alert.schedule, ['at any time']);
+  assert.equal(alert.groupName, null);
+  assert.equal(alert.prCreation, 'immediate');
+  assert.equal(alert.automerge, false);
+  const upgrade = { ...routine, newValue: semver.inc(pin.currentValue, 'patch') };
+  const contents = npm.updateDependency({ fileContent: validatorText, packageFile: validatorFile, upgrade });
+  assert.deepEqual(JSON.parse(contents), { ...manifest,
+    dependencies: { ...manifest.dependencies, [name]: upgrade.newValue } });
+  const dirs = determineLockFileDirs({ upgrades: [upgrade],
+    updatedPackageFiles: [{ path: validatorFile, contents }] }, { npm: npmFiles });
+  assert.deepEqual(dirs.npmLockDirs, [validatorLock]);
+}
+checked('Validator pins update with the lockfile, with separate review for majors and security alerts');
 for (const dep of [
   { ...config, manager: 'custom.regex', packageFile: 'build/security-tools.json',
     datasource: 'go', depName: 'golang.org/x/vuln', packageName: 'golang.org/x/vuln' },
@@ -264,6 +299,21 @@ const covered = new Set();
 const scratch = await mkdtemp(path.join(tmpdir(), 'relay-renovate-'));
 GlobalConfig.set({ localDir: scratch });
 try {
+  const { tgzUtils } = requireRenovate('@yarnpkg/core');
+  const { xfs, npath } = requireRenovate('@yarnpkg/fslib');
+  const cache = requireRenovate('cacache');
+  const archive = path.join(scratch, 'sample.tgz');
+  const target = await mkdtemp(path.join(scratch, 'extracted-'));
+  await writeFile(path.join(scratch, 'sample.txt'), 'relay fixture');
+  await requireRenovate('tar').create({ cwd: scratch, gzip: true, file: archive }, ['sample.txt']);
+  await tgzUtils.extractArchiveTo(await readFile(archive), xfs, { prefixPath: npath.toPortablePath(target) });
+  assert.equal(await readFile(path.join(target, 'sample.txt'), 'utf8'), 'relay fixture');
+  const cacheDir = path.join(scratch, 'cache');
+  await cache.put(cacheDir, 'sample', 'relay fixture');
+  assert.equal((await cache.get(cacheDir, 'sample')).data.toString(), 'relay fixture');
+  await cache.verify(cacheDir);
+  checked('Yarn extracts a real archive and the validator cache round-trips its contents');
+
   const registryFile = 'build/registry-tools.json';
   const registryText = await readFile(registryFile, 'utf8');
   const pin = JSON.parse(registryText);

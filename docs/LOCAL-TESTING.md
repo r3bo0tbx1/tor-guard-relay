@@ -108,6 +108,10 @@ The script runs `npm ci` in a temporary directory, rebuilds only native RE2 and 
 
 Renovate's npm manager updates [package.json](../build/renovate/package.json) and [package-lock.json](../build/renovate/package-lock.json) in the same validator PR. Review both files together. If lockfile generation fails, retry the bot update once the required packages are available. Keep the lockfile in place during validation.
 
+The validator lists `cacache`, `minimatch` and `tar` as exact dependencies so Renovate can update them. The [npm overrides](https://docs.npmjs.com/cli/v11/configuring-npm/package-json/#overrides) reference those pins only for the affected versions under Renovate. Routine minor and patch updates share a PR. Review major updates and security alerts separately.
+
+Run `npm audit --prefix build/renovate --package-lock-only` to check remaining advisories. Yarn core still uses its own `tar` 7. Keep those alerts visible until a compatible fix lands. The validator tests archive extraction and cache reads and writes. When Renovate ships fixed dependencies, remove each redundant override and its direct pin together, regenerate the lockfile and rerun validation.
+
 The checker uses Renovate's real presets, rule engine and version/advisory filters without live advisory queries. Security fixtures ensure routine compatibility limits and indirect-major deferrals do not suppress fix proposals. Reassess the documented limits when changing the source or Snowflake graph. Do not tidy the lock directory without the actual Lyrebird source.
 
 ## 🏗️ Build and inspect candidates

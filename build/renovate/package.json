@@ -8,6 +8,16 @@
     "re2": true
   },
   "dependencies": {
-    "renovate": "45.60.0"
+    "cacache": "21.0.2",
+    "minimatch": "11.0.31",
+    "renovate": "45.60.0",
+    "tar": "8.2.3"
+  },
+  "overrides": {
+    "renovate": {
+      "tar@>=8 <8.2.2": "$tar",
+      "minimatch@>=11 <11.0.25": "$minimatch",
+      "cacache@20": "$cacache"
+    }
   }
 }
