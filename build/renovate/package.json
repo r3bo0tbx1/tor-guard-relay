@@ -8,6 +8,6 @@
     "re2": true
   },
   "dependencies": {
-    "renovate": "45.57.0"
+    "renovate": "45.60.0"
   }
 }
