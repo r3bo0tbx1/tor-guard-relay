@@ -174,7 +174,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - name: 🔎 Check upstream dependencies and regenerate eligible pins
         id: probe
@@ -213,7 +213,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - name: 🔍 Reproduce the tested candidate on a clean runner
         id: replay
