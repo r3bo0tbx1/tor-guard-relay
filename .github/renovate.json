@@ -116,11 +116,11 @@
       "prPriority": 5
     },
     {
-      "description": "Update the exact validator dependency and its npm lock together",
+      "description": "Update exact validator dependencies and their npm lock together",
       "matchManagers": ["npm"],
       "matchFileNames": ["build/renovate/package.json"],
       "matchDatasources": ["npm"],
-      "matchPackageNames": ["renovate"],
+      "matchDepTypes": ["dependencies"],
       "rangeStrategy": "pin",
       "prPriority": 5,
       "schedule": ["* 0-3 * * 1"],
@@ -128,12 +128,23 @@
       "automerge": false
     },
     {
+      "description": "Group compatible validator security pin updates for review",
+      "matchManagers": ["npm"],
+      "matchFileNames": ["build/renovate/package.json"],
+      "matchDepTypes": ["dependencies"],
+      "matchPackageNames": ["cacache", "minimatch", "tar"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "🧩 Renovate validator dependencies",
+      "groupSlug": "renovate-validator-dependencies"
+    },
+    {
       "description": "Review received validator security alerts without the routine creation window",
       "matchManagers": ["npm"],
       "matchFileNames": ["build/renovate/package.json"],
       "matchDatasources": ["npm"],
-      "matchPackageNames": ["renovate"],
       "matchJsonata": ["isVulnerabilityAlert = true"],
+      "groupName": null,
+      "groupSlug": null,
       "schedule": ["at any time"],
       "prCreation": "immediate",
       "minimumReleaseAge": "0 days",
