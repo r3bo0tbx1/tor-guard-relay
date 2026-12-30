@@ -10,7 +10,7 @@
   "dependencies": {
     "cacache": "21.0.2",
     "minimatch": "11.0.31",
-    "renovate": "45.60.0",
+    "renovate": "45.60.2",
     "tar": "8.2.3"
   },
   "overrides": {
