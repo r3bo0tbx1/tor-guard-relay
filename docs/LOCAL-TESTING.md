@@ -110,7 +110,15 @@ Renovate's npm manager updates [package.json](../build/renovate/package.json) an
 
 The validator lists `cacache`, `minimatch` and `tar` as exact dependencies so Renovate can update them. The [npm overrides](https://docs.npmjs.com/cli/v11/configuring-npm/package-json/#overrides) reference those pins only for the affected versions under Renovate. Routine minor and patch updates share a PR. Review major updates and security alerts separately.
 
-Run `npm audit --prefix build/renovate --package-lock-only` to check remaining advisories. Yarn core still uses its own `tar` 7. Keep those alerts visible until a compatible fix lands. The validator tests archive extraction and cache reads and writes. When Renovate ships fixed dependencies, remove each redundant override and its direct pin together, regenerate the lockfile and rerun validation.
+Run `npm audit --prefix build/renovate --package-lock-only` to check remaining advisories. Keep Yarn's nested `tar` advisories visible until a compatible fix lands. The validator tests archive extraction and cache reads and writes.
+
+### 🧹 Obsolete validator overrides
+
+On the six-hour schedule or a blank manual run on `main`, 🔒🧅 checks the locked Renovate release's own dependency requirements. A reviewed override and its direct pin can be removed together when upstream pins an exact, compatible version at least as recent as the local fix. Ranges, major changes and shared references require manual review.
+
+The proposed tree must pass a clean npm audit, dependency checks, the validator and regression tests. The watch requires green source and published-image jobs, successful validation and CodeQL on the exact main commit, and an identical candidate on a fresh runner. The existing GitHub App can then open one review-only PR from `chore/renovate-override-cleanup`. Check the two npm files and wait for PR checks before merging. The Tor 👍 flow never merges cleanup PRs.
+
+To inspect the candidate locally, use a disposable checkout. `python3 scripts/release/cleanup-renovate.py` rewrites the two npm files when eligible. Without `--publish` it makes no GitHub writes. If there is no candidate, both files stay unchanged.
 
 The checker uses Renovate's real presets, rule engine and version/advisory filters without live advisory queries. Security fixtures ensure routine compatibility limits and indirect-major deferrals do not suppress fix proposals. Reassess the documented limits when changing the source or Snowflake graph. Do not tidy the lock directory without the actual Lyrebird source.
 

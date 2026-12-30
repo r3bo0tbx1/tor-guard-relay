@@ -106,6 +106,7 @@ class PublishTests(unittest.TestCase):
         self.open = [{'head': {'sha': HEAD, 'repo': {'full_name': REPO}}, 'base': {'ref': 'main'},
                       'user': {'login': BOT}, 'draft': True,
                       'body': proposer.PR_MARKER + f'\n<!-- tor-source-head:{HEAD} -->'
+                              + '\n<!-- tor-approval-after:2026-01-01T00:00:00Z -->'
                               + '\n<!-- tor-source-update:version=0.4.9.16 -->',
                       'title': '⬆️ build(deps): update authenticated Tor source to 0.4.9.16',
                       'assignees': [{'login': 'fixture'}],
@@ -123,6 +124,9 @@ class PublishTests(unittest.TestCase):
         method, path, body = self.writes[0]
         self.assertEqual((method, path, body['head'], body['base'], body['draft']),
                          ('POST', f'repos/{REPO}/pulls', proposer.BRANCH, 'main', True))
+        self.assertIn('👍 on **this PR description**', body['body'])
+        self.assertIn('<!-- tor-approval-after:', body['body'])
+        self.assertNotIn('approval comment', body['body'])
         self.assertIn(f'--force-with-lease=refs/heads/{proposer.BRANCH}:', self.push_calls()[0])
         self.assertEqual(json.loads(self.lock.read_text()), NEW)
 
@@ -132,6 +136,18 @@ class PublishTests(unittest.TestCase):
         self.run_publish()
         self.assertEqual(self.writes, [('POST', f'repos/{REPO}/issues/1/assignees', {'assignees': ['fixture']})])
         self.review.assert_called_once()
+
+    def test_legacy_comment_policy_is_replaced_once(self):
+        self.existing()
+        self.open[0]['body'] = self.open[0]['body'].replace('tor-approval-after:', 'old-policy:')
+        self.run_publish()
+        self.assertEqual(len(self.writes), 1)
+        method, path, data = self.writes[0]
+        self.assertEqual((method, path), ('PATCH', f'repos/{REPO}/pulls/1'))
+        self.assertIn('👍 on **this PR description**', data['body'])
+        self.open[0].update(data)
+        self.run_publish()
+        self.assertEqual(len(self.writes), 1)
 
     def test_same_proposal_is_a_noop_and_newer_proposal_updates_in_place(self):
         self.existing()
@@ -195,17 +211,17 @@ class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.prefix = f'repos/{REPO}'
         self.path = f'{self.prefix}/pulls/1'
-        self.comment_path = f'{self.prefix}/issues/1/comments'
         self.title = '⬆️ build(deps): update authenticated Tor source to 0.4.9.16'
         self.message = 'Update the reviewed Tor source from 0.4.9.15 to 0.4.9.16.'
         self.bot_account = {'login': BOT, 'type': 'Bot', 'id': 456}
-        self.owner = {'content': '+1', 'user': {'id': 123}}
+        self.owner = {'content': '+1', 'user': {'id': 123}, 'created_at': '2026-01-01T00:00:05Z'}
         self.pull = {'number': 1, 'state': 'open', 'draft': True, 'head': {'sha': HEAD},
                      'user': {'login': BOT}, 'base': {'ref': 'main'},
                      'body': f'{proposer.PR_MARKER}\n<!-- tor-source-head:{HEAD} -->\n'
+                             + '<!-- tor-approval-after:2026-01-01T00:00:00Z -->\n'
                              + ''.join(f'- [ ] {item}\n' for item in proposer.REVIEW_ITEMS)}
-        self.comment = {'id': 7, 'user': {'login': BOT}, 'body': f'<!-- tor-source-merge-approval:{HEAD} -->'}
-        env = patch.dict(proposer.os.environ, {'GH_REVIEW_READ_TOKEN': 'fixture', 'GITHUB_REPOSITORY_OWNER_ID': '123'})
+        env = patch.dict(proposer.os.environ, {'GH_REVIEW_READ_TOKEN': 'fixture', 'GITHUB_REPOSITORY_OWNER_ID': '123',
+                                             'GITHUB_SHA': BASE})
         env.start()
         self.addCleanup(env.stop)
 
@@ -215,31 +231,74 @@ class ReviewTests(unittest.TestCase):
             proposer.process_review(self.prefix, REPO, self.pull, HEAD, BOT, self.title, self.message)
         return api, github
 
-    def test_posts_a_new_comment_only_for_the_current_bot_revision(self):
-        stale = {**self.comment, 'body': f'<!-- tor-source-merge-approval:{BASE} -->'}
-        imitation = {**self.comment, 'user': {'login': 'someone'}}
-        previous_policy = {**self.comment, 'body': f'<!-- tor-source-review:{HEAD} -->'}
-        api, github = self.run_review([[stale, imitation, previous_policy], {}])
-        self.assertEqual(api.call_args.args[:2], (self.comment_path, 'POST'))
-        self.assertIn(self.comment['body'], api.call_args.args[2]['body'])
-        github.assert_not_called()
+    def test_requires_fresh_owner_reaction_on_the_description(self):
+        for reactions in ([], [{**self.owner, 'user': {'id': 999}}],
+                          [{**self.owner, 'content': 'heart'}],
+                          [{**self.owner, 'created_at': '2026-01-01T00:00:00Z'}],
+                          [{**self.owner, 'created_at': '2025-12-31T23:59:59Z'}]):
+            with self.subTest(reactions=reactions):
+                api, github = self.run_review([reactions])
+                api.assert_called_once_with(f'{self.prefix}/issues/1/reactions?content=%2B1&per_page=100',
+                                            paginate=True, token='fixture')
+                github.assert_not_called()
 
-    def test_requires_the_owner_and_all_required_checks(self):
-        api, github = self.run_review([[self.comment], [{'content': '+1', 'user': {'id': 999}}]])
-        self.assertEqual(api.call_count, 2)
-        github.assert_not_called()
-        for checks in ('[]', '[{"bucket":"pending"}]', '[{"bucket":"fail"}]'):
+    def test_scheduled_dispatch_is_isolated_from_pr_events(self):
+        workflow = (ROOT / '.github/workflows/assign.yml').read_text(encoding='utf-8')
+        approval, dispatch = workflow.split('  revalidate:\n')
+        self.assertIn("github.event_name == 'schedule' && github.ref == 'refs/heads/main'", approval)
+        self.assertNotIn('actions: write', approval)
+        self.assertIn("needs.approval.outputs.approved == 'true'", dispatch)
+        self.assertIn('security.yml/dispatches', dispatch)
+        self.assertNotIn('actions/checkout', dispatch)
+        self.assertNotIn('secrets.', dispatch)
+
+    def test_unmarked_or_stale_revision_cannot_approve(self):
+        for body in ('', self.pull['body'].replace(HEAD, BASE), self.pull['body'].replace('approval-after', 'old')):
+            with patch.dict(self.pull, {'body': body}):
+                api, github = self.run_review([])
+                api.assert_not_called()
+                github.assert_not_called()
+
+    def test_requires_all_required_checks(self):
+        for checks in ('[]', '[{"bucket":"pending"}]', '[{"bucket":"fail"}]', '[{"bucket":"skipping"}]'):
             with self.subTest(checks=checks):
-                api, github = self.run_review([[self.comment], [self.owner]], checks)
-                self.assertEqual(api.call_count, 2)
+                api, github = self.run_review([[self.owner]], checks)
+                self.assertEqual(api.call_count, 1)
                 github.assert_called_once()
 
+    def test_probe_only_requests_revalidation_for_a_passing_managed_pr(self):
+        pull = {**self.pull, 'user': {'type': 'Bot'},
+                'head': {'repo': {'full_name': REPO}, 'sha': HEAD, 'ref': proposer.BRANCH}}
+        for pulls, approvals, passed, expected in (
+                ([], [], False, False), ([pull, pull], [], True, False),
+                ([{**pull, 'user': {'type': 'User'}}], [self.owner], True, False),
+                ([{**pull, 'head': {**pull['head'], 'repo': {'full_name': 'other/fork'}}}], [self.owner], True, False),
+                ([pull], [], True, False), ([pull], [self.owner], False, False), ([pull], [self.owner], True, True)):
+            with patch.dict(proposer.os.environ, {'GH_TOKEN': 'read'}), \
+                    patch.object(proposer, 'api', side_effect=[pulls, approvals]) as api, \
+                    patch.object(proposer, 'checks_pass', return_value=passed):
+                self.assertEqual(proposer.pending_approval(REPO), expected)
+                self.assertTrue(all(len(call.args) == 1 for call in api.call_args_list))
+
+    def test_withdrawn_reaction_or_changed_main_blocks_merge(self):
+        for main, reactions in ((BASE, []), (HEAD, [self.owner])):
+            api, _ = self.run_review([[self.owner], self.pull, self.bot_account, {},
+                                      {'object': {'sha': main}}, reactions])
+            self.assertFalse(any('PUT' in call.args for call in api.call_args_list))
+
+    def test_required_checks_rechecked_before_merge(self):
+        with patch.object(proposer, 'checks_pass', side_effect=[True, False]):
+            api, _ = self.run_review([[self.owner], self.pull, self.bot_account, {},
+                                      {'object': {'sha': BASE}}, [self.owner]])
+            self.assertFalse(any('PUT' in call.args for call in api.call_args_list))
+
     def test_checks_boxes_marks_ready_and_squash_merges_the_verified_head(self):
-        api, github = self.run_review([[self.comment], [self.owner], self.pull, self.bot_account, {}, {'merged': True}])
-        patch_call, merge_call = api.call_args_list[-2:]
+        api, github = self.run_review([[self.owner], self.pull, self.bot_account, {},
+                                       {'object': {'sha': BASE}}, [self.owner], {'merged': True}])
+        patch_call, merge_call = api.call_args_list[3], api.call_args_list[-1]
         self.assertEqual(patch_call.args[:2], (self.path, 'PATCH'))
         self.assertEqual(patch_call.args[2]['body'].count('- [x] '), 2)
-        self.assertEqual(github.call_args.args[0], ['pr', 'ready', '1', '--repo', REPO])
+        self.assertEqual(github.call_args_list[1].args[0], ['pr', 'ready', '1', '--repo', REPO])
         self.assertEqual(merge_call.args, (f'{self.path}/merge', 'PUT', {
             'sha': HEAD, 'merge_method': 'squash', 'commit_title': self.title,
             'commit_message': f'{self.message}\n\nCo-authored-by: {BOT} <456+{BOT}@users.noreply.github.com>'}))
@@ -247,11 +306,12 @@ class ReviewTests(unittest.TestCase):
     def test_retries_a_merge_after_the_pr_was_marked_ready(self):
         ready = {**self.pull, 'draft': False, 'body': self.pull['body'].replace('[ ]', '[x]')}
         self.pull = ready
-        api, github = self.run_review([[self.comment], [self.owner], ready, self.bot_account, {'merged': True}])
+        api, github = self.run_review([[self.owner], ready, self.bot_account,
+                                       {'object': {'sha': BASE}}, [self.owner], {'merged': True}])
         self.assertEqual(api.call_args.args[:2], (f'{self.path}/merge', 'PUT'))
-        self.assertEqual(github.call_count, 1)
+        self.assertEqual(github.call_count, 2)
 
     def test_head_change_blocks_writes(self):
         changed = {**self.pull, 'head': {'sha': BASE}}
         with self.assertRaisesRegex(ValueError, 'changed while checking'):
-            self.run_review([[self.comment], [self.owner], changed])
+            self.run_review([[self.owner], changed])
