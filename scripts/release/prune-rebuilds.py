@@ -11,6 +11,8 @@ import re
 import subprocess as sp
 
 from registry_tools import ARCHES, VARIANTS, Client, architecture_digests, is_ghcr
+from fleet_reports import FleetGuard, MAX_REPORT_AGE
+import registry_recovery
 
 spec = importlib.util.spec_from_file_location('retired_images', Path(__file__).with_name('prune-old-images.py'))
 prune = importlib.util.module_from_spec(spec)
@@ -79,6 +81,8 @@ def validate_policy(policy, now, apply=False):
         if not policy['deployment_review_complete'] or not reviewed:
             raise ValueError('Deletion blocked: deployment coverage has not been verified')
         age = now - stamp(reviewed)
+        if 'fleet_revision' in policy and not timedelta(0) <= age <= MAX_REPORT_AGE:
+            raise ValueError('Deletion blocked: every signed report must be within the last 12 hours')
         if age < timedelta(0) or age > timedelta(days=7):
             raise ValueError('Deletion blocked: deployment review must be within the last seven days')
 
@@ -88,6 +92,8 @@ def deployment_protection(policy, now):
               'reason': 'Complete deployment protection was reviewed within seven days'}
     try:
         validate_policy(policy, now, apply=True)
+        if 'fleet_revision' in policy:
+            result['reason'] = 'All enrolled engines supplied verified signed reports within the last 12 hours'
     except ValueError as error:
         result.update(ready=False, reason=str(error))
     return result
@@ -249,7 +255,7 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
     if unresolved:
         raise ValueError('Deployed image identities cannot be resolved in the registry graph')
     protected_configs = set(originals) | (engine_ids & set(graph.configs))
-    protected_manifests = engine_ids | (set(originals) & set(graph.manifests))
+    protected_manifests = engine_ids | set(policy['protected_digests']) | (set(originals) & set(graph.manifests))
     for digest in graph.manifests:
         closure = graph.closure([digest])
         if closure & protected_manifests or any(
@@ -285,10 +291,14 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
             'attempts': [], 'removed_manifests': [], 'removed_packages': [], 'applied': False}
 
 
-def verify(client, report, packages=None):
+def verify_tags(client, report):
     actual = sorted(client.run('tag', 'ls', report['registry']).splitlines())
     if actual != sorted(report['tag_inventory']):
         raise ValueError('Registry tag inventory changed after preview')
+
+
+def verify(client, report, packages=None):
+    verify_tags(client, report)
     prune.verify(client, report)
     if packages is not None:
         removed = {item['id'] for item in report['removed_packages']}
@@ -307,15 +317,16 @@ def apply_registry(client, report, packages=None, save=lambda: None, checkpoint=
         if digest in report['protected']['manifests']:
             raise ValueError('Deletion target overlaps a retained image')
         verify(client, report, packages)
-        if packages is not None:
-            if prune.package_identity(packages.get(item['id'])) != item or item['tags']:
-                raise ValueError('Package deletion target changed')
         attempt = {'digest': digest, 'package_id': item['id'] if packages is not None else None, 'status': 'requested'}
         report['attempts'].append(attempt)
         save()
         if checkpoint:
             checkpoint(report['registry'], attempt)
+        verify_tags(client, report)
+        prune.verify(client, report, heads_only=True)
         if packages is not None:
+            if prune.package_identity(packages.get(item['id'])) != item or item['tags']:
+                raise ValueError('Package deletion target changed')
             packages.delete(item['id'])
         else:
             client.run('manifest', 'delete', report['registry'] + '@' + digest)
@@ -369,6 +380,8 @@ def main():
     parser.add_argument('--policy', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--fleet', action='store_true', help='Require a fresh signed inventory for each engine')
+    parser.add_argument('--recovery-dir', type=Path, help='Downloaded OCI recovery batch required before deletion')
     parser.add_argument('--confirm-plan', default='')
     parser.add_argument('--legacy', type=Path, help='Exact reviewed legacy Hub graph identities')
     parser.add_argument('--automatic', action='store_true', help='Apply only after the live notice, interval and deployment gates')
@@ -379,6 +392,12 @@ def main():
     now = datetime.now(timezone.utc)
     policy = json.loads(args.policy.read_text(encoding='utf-8'))
     catalog = json.loads(args.catalog.read_text(encoding='utf-8'))
+    if args.apply and not args.fleet:
+        raise ValueError('Deletion requires live signed fleet coverage')
+    if args.fleet:
+        fleet = FleetGuard(policy, args.owner.lower())
+        policy = fleet.snapshot(now)
+        print('Verified all enrolled engine reports.')
     validate_policy(policy, now, args.apply)
     if args.apply and policy.get('deletion_paused') is not False:
         raise ValueError('Registry deletion is paused. Only read-only previews are available.')
@@ -391,6 +410,7 @@ def main():
         automatic = load_automation()
 
         def authorize():
+            automatic.check_revision(args.owner + '/tor-guard-relay')
             decision = automatic.evaluate(args.owner + '/tor-guard-relay', policy, legacy,
                                           os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''),
                                           datetime.now(timezone.utc), int(os.environ.get('GITHUB_RUN_ID', '0')))
@@ -451,6 +471,10 @@ def main():
             verify_layers(client, report)
         deployment = None
         if automatic and any(report['manifest_targets'] or report['package_targets'] for report in reports):
+            if not args.recovery_dir:
+                raise ValueError('Missing independent recovery batch')
+            registry_recovery.recover(result, args.recovery_dir, args.owner.lower(), offline=True)
+            fleet.recheck(policy, datetime.now(timezone.utc))
             if authorize() != gate:
                 raise ValueError('Retirement authorization changed during planning')
             deployment = automatic.start(repository, fingerprint, gate['contract_sha256'])
@@ -461,7 +485,14 @@ def main():
             if not deployment:
                 raise ValueError('Cannot delete without a durable retention record')
             if attempt['status'] == 'requested':
-                validate_policy(policy, datetime.now(timezone.utc), apply=True)
+                moment = datetime.now(timezone.utc)
+                validate_policy(policy, moment, apply=True)
+                automatic.check_revision(repository)
+                current = automatic.check_notice(repository, os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''),
+                                                  policy, legacy, moment)
+                if not current['due'] or current['notice_updated_at'] != gate['notice_updated_at']:
+                    raise ValueError('Retirement notice changed during cleanup')
+                fleet.recheck(policy, moment)
             automatic.checkpoint(repository, deployment, registry, attempt)
 
         try:

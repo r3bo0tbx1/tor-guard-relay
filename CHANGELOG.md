@@ -4,17 +4,17 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ## [Unreleased]
 
-### 🛡️ Fleet protection preview
+### 🛡️ Signed fleet protection and opt-in registry cleanup
 
 - Configure private GitHub inventory repositories at enrollment with separate writer credentials and a read-only preview token. Add a six-hour systemd timer and preserve signed HTTPS reporting.
 
-- Verify signed, outbound Docker inventories from enrolled engines during opt-in registry previews. Keep existing pins and require separate operator review.
-- Add a local OCI backup and offline restoration check for both registries' proposed retirement batches. Keep deletion paused.
+- Verify fresh signed inventories from every enrolled engine before planning and recheck coverage before each removal. Preserve existing pins and both architectures.
+- Back up each proposed Docker Hub and GHCR batch, download the recovery artifact and verify offline restoration before deletion.
 
 ### 🛡️ Workflow reliability and registry retention
 
 - Align PR validation and both security jobs on Node 26 and check the Renovate engine range for each runtime.
-- Pause manual and automated deletion during migration. Keep weekly previews and report stale fleet protection separately from the notice deadline.
+- Require an explicit `RELAY_RETENTION_ENABLED=true` Actions variable for manual and scheduled cleanup. Keep weekly previews independent of that switch.
 - Archive verified publication identities after successful weekly previews. Limit cleanup to one graph per registry by default, preserve shared architecture images and record each request and confirmation for reconciliation.
 
 ### 🧅 Tor 0.4.9.16 source update

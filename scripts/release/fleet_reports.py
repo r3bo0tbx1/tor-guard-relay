@@ -1,6 +1,7 @@
-"""Sign outbound Docker inventories and verify the enrolled fleet for a paused preview."""
+"""Sign Docker inventories and derive temporary protection from the enrolled fleet."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 import github_inventory as github
 NAMESPACE = 'tor-guard-relay-fleet-v1'
 LIMIT = 65536
+MAX_REPORT_AGE = timedelta(hours=12)
 
 
 def canonical(report):
@@ -96,10 +98,8 @@ def send_github(report, endpoint, key, token_path):
                  envelope, check_previous)
 
 
-def preview(policy, roster, expected, owner, now):
-    if policy.get('deletion_paused') is not True:
-        raise ValueError('Fleet preview requires the migration pause')
-    if not isinstance(roster, list) or expected < 1 or len(roster) != expected:
+def collect(roster, expected, owner, reader):
+    if not isinstance(roster, list) or type(expected) is not int or expected < 1 or len(roster) != expected:
         raise ValueError('Incomplete engine roster')
     use_github = any('github_repository' in row for row in roster)
     if use_github:
@@ -114,14 +114,61 @@ def preview(policy, roster, expected, owner, now):
     reports = []
     for row in roster:
         if use_github:
-            envelope, _ = github.read(row[location], owner, os.environ['RELAY_FLEET_READ_TOKEN'])
+            envelope, _ = github.read(row[location], owner, reader)
         else:
             envelope = transfer(row)
         reports.append(verify(envelope, row['engine_id_sha256'], row['public_key']))
+    return reports
+
+
+def prepare(policy, reports, expected, owner, now, *, preview_only):
     spec = importlib.util.spec_from_file_location('review', Path(__file__).with_name('review-fleet-protection.py'))
     review = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(review)
-    return review.prepare(policy, reports, expected, False, owner, now, preview_only=True)
+    return review.prepare(policy, reports, expected, not preview_only, owner, now, preview_only=preview_only)
+
+
+def preview(policy, roster, expected, owner, now):
+    reports = collect(roster, expected, owner, os.environ.get('RELAY_FLEET_READ_TOKEN'))
+    return prepare(policy, reports, expected, owner, now, preview_only=True)
+
+
+class FleetGuard:
+    """Only private GitHub enrollments may authorize retention. Never export raw reports."""
+
+    def __init__(self, policy, owner):
+        self.base = policy
+        self.owner = owner
+        self.reader = os.environ.pop('RELAY_FLEET_READ_TOKEN', '')
+        raw = os.environ.pop('RELAY_FLEET_ROSTER', '')
+        count = os.environ.get('RELAY_FLEET_ENGINE_COUNT', '')
+        self.enabled = os.environ.get('RELAY_RETENTION_ENABLED') == 'true'
+        if not self.reader or not raw or not re.fullmatch('[1-9][0-9]?', count):
+            raise ValueError('Signed fleet coverage requires the reader, roster and independent engine count')
+        self.expected = int(count)
+        try:
+            self.roster = json.loads(raw)
+            for entry in self.roster:
+                github.validate_enrollment(entry, owner)
+        except (ValueError, TypeError, KeyError):
+            raise ValueError('Invalid private GitHub fleet roster') from None
+
+    def snapshot(self, now):
+        try:
+            reports = collect(self.roster, self.expected, self.owner, self.reader)
+            result = prepare(self.base, reports, self.expected, self.owner, now, preview_only=False)
+        except Exception:
+            raise ValueError('Signed fleet verification failed. Check repository access, identities and freshness.') from None
+        oldest = datetime.fromisoformat(result['deployment_reviewed_at'].replace('Z', '+00:00'))
+        if now - oldest > MAX_REPORT_AGE:
+            raise ValueError('Fleet report older than 12 hours. Check the reporting timers.')
+        result['deletion_paused'] = self.base.get('deletion_paused') is not False or not self.enabled
+        result['fleet_revision'] = hashlib.sha256(canonical([self.roster, reports])).hexdigest()
+        return result
+
+    def recheck(self, expected, now):
+        if self.snapshot(now) != expected:
+            raise ValueError('Signed fleet changed. Generate a fresh plan before removal.')
 
 
 def main():

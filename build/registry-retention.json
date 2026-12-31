@@ -1,10 +1,10 @@
 {
   "keep_builds": 2,
   "grace_days": 14,
-  "deletion_paused": true,
+  "deletion_paused": false,
   "max_graphs_per_registry": 1,
-  "deployment_review_complete": true,
-  "deployment_reviewed_at": "2026-10-10T09:03:03Z",
+  "deployment_review_complete": false,
+  "deployment_reviewed_at": null,
   "protected_digests": [
     "sha256:845fd1722a9a3314206680fb476f003e459126420743157eafe56cc74a83f728",
     "sha256:32f0e13350a6bd693d9ac9b3c5e425c83da1f46fceec8a71bf8d502b153f35cd",

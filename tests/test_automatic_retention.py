@@ -64,6 +64,24 @@ class NoticeAPI:
         self.statuses[identity] = [{'state': state, 'created_at': (NOW - timedelta(days=days)).isoformat()}]
 
 
+class WorkflowTests(unittest.TestCase):
+    def test_every_apply_requires_fleet_and_downloaded_recovery(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
+        self.assertEqual(workflow.count('--apply'), 1)
+        for line in workflow.splitlines():
+            if 'prune-rebuilds.py' in line or 'automatic-retention.py' in line:
+                self.assertIn('--fleet', line)
+        job = workflow.split('\n  automatic-apply:', 1)[1].split('\n  rebuild-retention:', 1)[0]
+        checks = ['needs.automatic-gate.outputs.due', 'group: registry-publishing', 'automatic-retention.py',
+                  'check-retention-ready.py', 'collect-retention-builds.py', 'prune-rebuilds.py',
+                  'inputs.plan_sha256', 'registry_recovery.py', 'id: backup',
+                  'artifact-ids: ${{ steps.backup.outputs.artifact-id }}', 'cmp automatic-retention-preview.json',
+                  '--recovery-dir "$RUNNER_TEMP/recovery-readback"', '--apply --automatic --confirm-plan']
+        start = 0
+        for check in checks:
+            start = job.index(check, start) + len(check)
+
+
 class AutomaticClockTests(unittest.TestCase):
     def setUp(self):
         self.policy = policy()
@@ -75,6 +93,21 @@ class AutomaticClockTests(unittest.TestCase):
     def test_no_notice_blocks_without_mutation_or_history_calls(self):
         self.assertFalse(self.evaluate(url='')['due'])
         self.assertFalse(self.api.calls)
+
+    def test_apply_rejects_stale_main_and_wrong_ref(self):
+        sha = 'a' * 40
+        with mock.patch.dict(os.environ, GITHUB_SHA=sha, GITHUB_REF='refs/heads/main',
+                             GITHUB_REPOSITORY=REPOSITORY), mock.patch.object(auto.sp, 'check_output', return_value=sha), \
+                mock.patch.object(auto, 'api', return_value={'object': {'sha': sha}}) as api:
+            auto.check_revision(REPOSITORY)
+            api.return_value = {'object': {'sha': 'b' * 40}}
+            with self.assertRaisesRegex(ValueError, 'main revision'):
+                auto.check_revision(REPOSITORY)
+            api.reset_mock()
+            os.environ['GITHUB_REF'] = 'refs/heads/other'
+            with self.assertRaisesRegex(ValueError, 'main revision'):
+                auto.check_revision(REPOSITORY)
+            api.assert_not_called()
 
     def test_migration_pause_is_independent_of_the_notice_clock(self):
         self.assertEqual(self.evaluate()['state'], 'ready')
@@ -252,7 +285,7 @@ class LegacyScopeTests(unittest.TestCase):
                 (work / (name + '.json')).write_text(json.dumps(data))
             arguments = ['retention', '--owner', 'fixture', '--policy', str(work / 'policy.json'),
                          '--catalog', str(work / 'catalog.json'), '--legacy', str(work / 'legacy.json'),
-                         '--output', str(work / 'result.json'), '--apply']
+                         '--output', str(work / 'result.json'), '--apply', '--fleet']
             cases = [('fresh', timedelta(), 'Publish the notice'),
                      ('seven-day boundary', timedelta(days=7), 'Publish the notice'),
                      ('expired', timedelta(days=7, seconds=1), 'seven days'),
@@ -262,7 +295,11 @@ class LegacyScopeTests(unittest.TestCase):
                     self.policy['deployment_reviewed_at'] = (NOW - age).isoformat()
                     (work / 'policy.json').write_text(json.dumps(self.policy))
                     with retention_clock(), mock.patch.object(sys, 'argv', arguments), \
+                            mock.patch.object(rebuild, 'FleetGuard') as guard, \
+                            mock.patch.object(rebuild, 'load_automation', return_value=auto), \
+                            mock.patch.object(auto, 'check_revision'), \
                             mock.patch.object(rebuild, 'RetentionClient') as client:
+                        guard.return_value.snapshot.return_value = self.policy
                         with mock.patch.dict(os.environ, {'REGISTRY_RETIREMENT_NOTICE_URL': ''}):
                             with self.assertRaisesRegex(ValueError, reason):
                                 rebuild.main()
@@ -275,6 +312,8 @@ class AutomaticApplyTests(unittest.TestCase):
         self.work = tempfile.TemporaryDirectory()
         self.addCleanup(self.work.cleanup)
         self.directory = Path(self.work.name)
+        self.fleet = mock.Mock()
+        self.recovery = mock.Mock()
         self.hub, self.ghcr = Builds('fixture/onion-relay'), Builds('ghcr.io/fixture/onion-relay')
         catalog = copy.deepcopy(self.hub.catalog)
         catalog['current'] = catalog['current'] + self.ghcr.catalog['current']
@@ -283,7 +322,7 @@ class AutomaticApplyTests(unittest.TestCase):
         settings = policy()
         for name, data in [('policy', settings), ('catalog', catalog), ('legacy', LEGACY)]:
             (self.directory / (name + '.json')).write_text(json.dumps(data))
-        self.arguments = ['retention', '--owner', 'fixture', '--policy', str(self.directory / 'policy.json'),
+        self.arguments = ['retention', '--owner', 'fixture', '--fleet', '--policy', str(self.directory / 'policy.json'),
                           '--catalog', str(self.directory / 'catalog.json'), '--legacy', str(self.directory / 'legacy.json'),
                           '--output', str(self.directory / 'result.json')]
         hub, ghcr = self.hub, self.ghcr
@@ -312,7 +351,10 @@ class AutomaticApplyTests(unittest.TestCase):
                 self.router.select(reference)
 
     def invoke(self, arguments, automatic=None):
+        self.fleet.snapshot.return_value = json.loads((self.directory / 'policy.json').read_text())
         with retention_clock(), mock.patch.object(sys, 'argv', arguments), \
+                mock.patch.object(rebuild, 'FleetGuard', return_value=self.fleet), \
+                mock.patch.object(rebuild.registry_recovery, 'recover', self.recovery), \
                 mock.patch.object(rebuild, 'RetentionClient', return_value=self.router), \
                 mock.patch.object(rebuild.prune, 'Packages', return_value=self.ghcr), \
                 mock.patch.object(rebuild.prune, 'release_snapshot', return_value=[]):
@@ -326,12 +368,52 @@ class AutomaticApplyTests(unittest.TestCase):
         self.invoke(self.arguments)
         fingerprint = json.loads((self.directory / 'result.json').read_text())['plan_sha256']
         automatic = mock.Mock()
-        automatic.evaluate.return_value = {'due': True, 'contract_sha256': '2' * 64}
+        automatic.evaluate.return_value = {'due': True, 'contract_sha256': '2' * 64, 'notice_updated_at': 'original'}
+        automatic.check_notice.return_value = {'due': True, 'notice_updated_at': 'original'}
         def start(*args):
             self.assertFalse(self.hub.deletions or self.ghcr.deletions)
             return 99
         automatic.start.side_effect = start
-        return self.arguments + ['--apply', '--automatic', '--confirm-plan', fingerprint], automatic
+        return self.arguments + ['--apply', '--automatic', '--recovery-dir', str(self.directory / 'readback'),
+                                 '--confirm-plan', fingerprint], automatic
+
+    def test_static_approval_and_missing_recovery_cannot_authorize_removal(self):
+        args, automatic = self.prepare()
+        with self.assertRaisesRegex(ValueError, 'signed fleet'):
+            self.invoke([arg for arg in args if arg != '--fleet'], automatic)
+        with self.assertRaisesRegex(ValueError, 'recovery batch'):
+            self.invoke(args[:args.index('--recovery-dir')] + args[-2:], automatic)
+        self.recovery.side_effect = ValueError('Corrupt backup')
+        with self.assertRaisesRegex(ValueError, 'Corrupt backup'):
+            self.invoke(args, automatic)
+        automatic.start.assert_not_called()
+        self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_fleet_drift_blocks_before_and_during_batch(self):
+        args, automatic = self.prepare()
+        self.fleet.recheck.side_effect = ValueError('Fleet changed')
+        with self.assertRaisesRegex(ValueError, 'Fleet changed'):
+            self.invoke(args, automatic)
+        automatic.start.assert_not_called()
+        self.fleet.recheck.side_effect = [None, None, ValueError('Fleet changed')]
+        with self.assertRaisesRegex(ValueError, 'Fleet changed'):
+            self.invoke(args, automatic)
+        self.assertEqual(len(self.hub.deletions), 1)
+        self.assertFalse(self.ghcr.deletions)
+        automatic.finish.assert_called_once_with(REPOSITORY, 99, 'failure')
+
+    def test_main_or_notice_change_after_intent_stops_first_request(self):
+        for item in ('main', 'notice'):
+            with self.subTest(item=item):
+                args, automatic = self.prepare()
+                if item == 'main':
+                    automatic.check_revision.side_effect = [None, None, ValueError('main changed')]
+                else:
+                    automatic.check_notice.return_value = {'due': False}
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    self.invoke(args, automatic)
+                self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+                automatic.finish.assert_called_once_with(REPOSITORY, 99, 'failure')
 
     def test_durable_intent_precedes_deletion_and_success_follows_verification(self):
         arguments, automatic = self.prepare()
@@ -344,6 +426,9 @@ class AutomaticApplyTests(unittest.TestCase):
         self.assertEqual(len(self.hub.deletions), 12)
         self.assertEqual(len(self.ghcr.deletions), 12)
         self.assertEqual(automatic.checkpoint.call_count, 48)
+        self.assertEqual(self.fleet.recheck.call_count, 25)
+        self.recovery.assert_called_once()
+        self.assertTrue(self.recovery.call_args.kwargs['offline'])
 
     def test_pause_blocks_manual_and_automatic_apply_even_with_valid_review(self):
         path = self.directory / 'policy.json'

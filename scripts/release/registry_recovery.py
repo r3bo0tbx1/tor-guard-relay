@@ -1,4 +1,4 @@
-"""Copy a paused retention batch into independent OCI layouts and rehearse offline recovery."""
+"""Copy an unapplied retention batch into independent OCI layouts and rehearse offline recovery."""
 import argparse
 import json
 from pathlib import Path
@@ -48,8 +48,9 @@ def rehearse(client, source, destination, root):
 
 
 def recover(plan, directory, owner, *, offline=False):
-    if plan.get('deletion_paused') is not True or plan.get('completed') is not False:
-        raise ValueError('A paused, unapplied preview is required')
+    if (plan.get('completed') is not False or plan.get('interrupted') or 'cleanup_deployment_id' in plan
+            or any(row.get('applied') or row.get('attempts') for row in plan['registries'])):
+        raise ValueError('An unapplied preview is required')
     if not re.fullmatch('[a-z0-9-]+', owner):
         raise ValueError('Invalid owner')
     hub = owner + '/onion-relay'

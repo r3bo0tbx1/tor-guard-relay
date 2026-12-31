@@ -264,6 +264,13 @@ class RebuildTests(unittest.TestCase):
         self.policy['protected_digests'] = [row['index_digest']]
         self.assertIn(row['index_digest'], self.plan()['protected']['manifests'])
 
+    def test_explicit_arm64_pin_keeps_parent_and_amd64(self):
+        row = self.fixture.catalog['publications'][1]['rows'][0]
+        self.policy['protected_digests'] = [row['architectures']['arm64']]
+        protected = self.plan()['protected']['manifests']
+        self.assertIn(row['index_digest'], protected)
+        self.assertIn(row['architectures']['amd64'], protected)
+
     def test_containerd_engine_index_id_protects_both_architectures(self):
         row = self.fixture.catalog['publications'][1]['rows'][0]
         self.policy['protected_image_ids'] = [row['index_digest']]
@@ -318,6 +325,16 @@ class RebuildTests(unittest.TestCase):
         self.fixture.entries[999] = self.fixture.image('new-untagged', '2.2.0', 'amd64')
         with self.assertRaisesRegex(ValueError, 'Package inventory changed'):
             rebuild.apply_registry(self.fixture, report, self.fixture)
+        self.assertFalse(self.fixture.deletions)
+
+    def test_retag_during_checkpoint_prevents_delete(self):
+        report = self.plan()
+
+        def retag(registry, attempt):
+            self.fixture.tags['latest'] = attempt['digest']
+
+        with self.assertRaisesRegex(ValueError, 'tag changed'):
+            rebuild.apply_registry(self.fixture, report, self.fixture, checkpoint=retag)
         self.assertFalse(self.fixture.deletions)
 
     def test_forged_target_overlapping_protected_graph_is_rejected(self):
@@ -381,6 +398,13 @@ class RebuildTests(unittest.TestCase):
                 rebuild.validate_policy(self.policy, NOW, True)
         self.policy['deployment_reviewed_at'] = NOW.isoformat()
         rebuild.validate_policy(self.policy, NOW, True)
+
+    def test_live_coverage_expires_sooner_than_offline_review(self):
+        self.policy.update(fleet_revision='a' * 64, deployment_review_complete=True, deployment_reviewed_at=NOW.isoformat())
+        fresh = rebuild.deployment_protection(self.policy, NOW + timedelta(hours=12))
+        self.assertTrue(fresh['ready'])
+        self.assertIn('12 hours', fresh['reason'])
+        self.assertFalse(rebuild.deployment_protection(self.policy, NOW + timedelta(hours=12, seconds=1))['ready'])
 
     def test_policy_cannot_lower_safety_minima_or_use_invalid_digests(self):
         for field, value in (('keep_builds', 1), ('grace_days', 6), ('keep_builds', True), ('protected_digests', ['bad'])):

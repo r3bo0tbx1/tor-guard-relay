@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import subprocess as sp
 
+from fleet_reports import FleetGuard
+
 spec = importlib.util.spec_from_file_location('rebuild_retention', Path(__file__).with_name('prune-rebuilds.py'))
 rebuild = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rebuild)
@@ -103,7 +105,7 @@ def evaluate(repository, policy, legacy, url, now, current_run=0, fetch=api):
     elif policy.get('deletion_paused') is not False:
         state = 'paused'
         result['due'] = False
-        result['reason'] = 'Registry deletion paused for migration. ' + result['reason']
+        result['reason'] = 'Registry deletion paused by policy or activation setting. ' + result['reason']
     elif result['due']:
         state = 'ready'
     elif result['reason'].startswith('Waiting for'):
@@ -135,6 +137,16 @@ def eligibility(repository, policy, legacy, url, now, current_run=0, fetch=api):
     if not protection['ready']:
         return {**result, 'due': False, 'reason': protection['reason']}
     return {**result, 'reason': 'Notice, interval and deployment protection permit a fresh cleanup plan'}
+
+
+def check_revision(repository):
+    revision = os.environ.get('GITHUB_SHA', '')
+    if (os.environ.get('GITHUB_REF') != 'refs/heads/main'
+            or os.environ.get('GITHUB_REPOSITORY') != repository
+            or not re.fullmatch('[0-9a-f]{40}', revision)
+            or sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() != revision
+            or api(f'repos/{repository}/git/ref/heads/main')['object']['sha'] != revision):
+        raise ValueError('Registry retirement requires the current main revision')
 
 
 def post(path, body):
@@ -181,6 +193,7 @@ def main():
     parser.add_argument('--legacy', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--notice-draft', type=Path)
+    parser.add_argument('--fleet', action='store_true', help='Check the live signed GitHub roster')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9-]+/tor-guard-relay', args.repository):
         raise ValueError('Expected the relay repository')
@@ -208,6 +221,9 @@ def main():
                 'GitHub releases, source tags and uploaded release assets remain available.\n\n' + marker(policy, legacy) + '\n')
         args.notice_draft.write_text(text, encoding='utf-8', newline='\n')
         return
+    if args.fleet:
+        policy = FleetGuard(policy, args.repository.split('/')[0].lower()).snapshot(datetime.now(timezone.utc))
+        print('Verified all enrolled engine reports.')
     result = evaluate(args.repository, policy, legacy, os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''),
                       datetime.now(timezone.utc), int(os.environ.get('GITHUB_RUN_ID', '0')))
     args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8', newline='\n')
@@ -222,6 +238,8 @@ def main():
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
             stream.write('## 🧹 Registry retention · ' + state.upper() + '\n\n' + result['reason'] + '\n\n')
+            if args.fleet:
+                stream.write('Verified all enrolled engine reports.\n\n')
             if not result['due']:
                 stream.write('**No deletion authorized.** See [the retention guide](https://github.com/'
                              + args.repository + '/blob/main/docs/REGISTRY-RETENTION.md).\n\n')

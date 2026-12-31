@@ -102,7 +102,7 @@ The cleanup helper defaults to planning. With `--apply`, it checks the retained 
 
 ### 🧹 Retired container versions
 
-For superseded rebuilds, see [🛡️ Registry storage and image protection](../../docs/REGISTRY-RETENTION.md). **Deletion is paused** in `build/registry-retention.json`. Weekly previews can archive verified publication metadata through `retention_archive.py` after a successful plan. Daily checks report eligibility. Neither a fresh review nor a manual trigger overrides the pause. After resumption, both apply paths require fresh fleet coverage, the notice and interval checks and an unchanged plan. The batch limit defaults to one image graph per registry. Unknown content stays protected.
+For superseded rebuilds, see [🛡️ Registry storage and image protection](../../docs/REGISTRY-RETENTION.md). Weekly previews archive verified publication metadata through `retention_archive.py`. The daily check and manual apply share one path. Both require `RELAY_RETENTION_ENABLED=true`, `deletion_paused: false`, a complete signed GitHub fleet snapshot no older than 12 hours, a valid notice, an unchanged plan and verified offline recovery from the downloaded artifact. The default limit is one image graph per registry. Unknown content stays protected.
 
 The **🗑️🧹** workflow keeps `inventory` as its read-only default. `rebuild-plan` reviews both recorded legacy images and superseded rebuilds without hardcoding the current version. Actual deletion uses the unified notice-gated `rebuild-apply` or `automatic-run` path. They require a completed publication, its later successful full **🔒🧅** audit and matching retained publication evidence. Active release runs block retirement. Publication and cleanup share a registry mutation lock.
 

@@ -8,9 +8,9 @@ This cleanup targets reviewed old **registry image manifests in Docker Hub and G
 
 ## 🧭 Preview first
 
-**⏸️ Deletion is paused during migration.** The [retention policy](../build/registry-retention.json) sets `deletion_paused` to `true`. Both manual and automatic deletion require an explicit `false`. Keep the pause in place until current fleet coverage and independent image recovery have been tested. Merging this change, refreshing an inventory or waiting longer cannot lift it.
+**⏸️ Cleanup is opt-in.** Both manual and scheduled deletion require the Actions repository variable `RELAY_RETENTION_ENABLED` to equal `true` and the [retention policy](../build/registry-retention.json) to set `deletion_paused` to `false`. Leave the variable unset until you have verified fleet coverage and recovery. To pause, remove the variable and cancel any active or queued apply run. Reconcile any recorded attempts before restarting.
 
-The **🗑️🧹** workflow continues its weekly inventory and preview, plus a daily eligibility check. The public notice must be at least 14 days old. After a batch, the next one must wait at least 14 days. The fleet review must cover all known deployments and be no more than seven days old.
+The **🗑️🧹** workflow runs a weekly inventory and preview, plus a daily eligibility check. The public notice must be at least 14 days old. After a batch, the next one must wait at least 14 days. Every enrolled engine must have a valid signed report no more than 12 hours old.
 
 ```mermaid
 flowchart TD
@@ -21,7 +21,8 @@ flowchart TD
     Preview --> Review["⏳ Published notice + 14 days + fresh deployment coverage"]
     Review --> Pause{"⏸️ Deletion paused?"}
     Pause -->|Yes| Report["📎 Preview only"]
-    Pause -->|No| Intent["📋 Exact plan SHA256 + durable cleanup intent"]
+    Pause -->|No| Backup["📦 Back up both batches and restore from downloaded copies"]
+    Backup --> Intent["📋 Exact plan SHA256 + durable cleanup intent"]
     Intent --> Recheck["🔍 Recheck tags, package IDs and retained images"]
     Recheck --> Remove["🧹 Remove only verified superseded manifests"]
     Remove --> Verify["✅ Retained graphs and release assets unchanged"]
@@ -38,13 +39,13 @@ flowchart TD
 | Reviewed Docker image IDs and explicit digests | Only untagged GHCR package versions or unreferenced Hub manifests |
 | Other tagged images and unknown GHCR images | Only exact reviewed legacy Hub graphs or recorded rebuilds |
 
-Both registries are planned before any mutation. Publication and maintenance share the registry mutation lock. Apply requires the SHA256 from an unchanged preview, a complete deployment review within seven days, live package metadata and unchanged tag/manifest/config identities. New tags or package versions abort removal. Retained layers must exist before and after cleanup. Docker Hub reference/access errors stop the operation; the helper never forces deletion or deletes blobs directly. Evidence records each request before sending it, then marks completed removals. A timed-out request can still complete asynchronously; reconcile its exact digest before another apply.
+Both registries are planned under the publication lock. Apply requires the exact plan SHA256, the current main revision, matching signed fleet data and unchanged live registry identities. Before each request, the workflow rechecks the notice, main revision and fleet. It checks retained layers before and after cleanup. Registry errors stop the batch. The helper never forces removal or deletes blobs directly. Reconcile each unconfirmed request before retrying because a timeout can still result in a deletion.
 
 ## ⏳ Keep the published notice valid
 
 1. Keep [issue #127](https://github.com/r3bo0tbx1/tor-guard-relay/issues/127) open and preserve the `registry-retirement-policy-sha256` line. The [notice](REGISTRY-RETIREMENT-NOTICE.md) binds the rules and [legacy digest list](../build/retired-image-builds.json). Reuse the existing issue while the contract is unchanged.
 2. In **Settings → Secrets and variables → Actions → Variables**, set `REGISTRY_RETIREMENT_NOTICE_URL` to that issue's URL. This is a public URL, not a secret or a credential.
-3. Collect fresh reports before any planned cleanup. Only update `deployment_reviewed_at` after reviewing the entire fleet, including stopped containers and rollback images.
+3. Verify all [enrolled GitHub reports](GITHUB-FLEET.md) and protect any additional dormant or rollback images in the policy. The workflow derives coverage and the oldest observation in memory. Leave the tracked review fields unset or incomplete.
 4. The daily check uses GitHub's issue creation/update timestamps in UTC. Notice edits restart the full window. A closed, foreign, bot-authored, untrusted or mismatched notice cannot authorize removal.
 5. Once resumed, the workflow rechecks eligibility under the publication lock, builds both plans, saves the exact intent and applies only an unchanged plan. `automatic-run` checks the same rules on demand.
 
@@ -86,17 +87,17 @@ WSL can inspect a remote engine only through an existing authenticated connectio
 
 Docker image IDs can represent a config digest or a manifest/index digest, depending on the engine's image store. The planner resolves either form and protects its parent indexes and architecture children. An unresolved deployment identity blocks the plan instead of being silently ignored.
 
-Merge the resulting `protected_image_ids` and `protected_digests` into `build/registry-retention.json`. Only after every deployment host, dormant deployment and planned rollback is accounted for should the maintainer set `deployment_review_complete` to `true` and `deployment_reviewed_at` to the review's UTC timestamp. A local engine with zero relays cannot certify a remote fleet. External users' digest pins are not discoverable from the registry; publish the retention policy before retiring builds they may use.
+Use `protected_image_ids` and `protected_digests` for additional rollback or dormant image pins. A local engine with zero relays cannot certify a remote fleet. External digest pins are invisible to the workflow.
 
-### 🔏 Optional signed fleet reports
+### 🔏 Signed fleet reports
 
-The weekly preview and manual `rebuild-plan` can combine fresh reports from enrolled engines. Choose either [private GitHub repositories](GITHUB-FLEET.md) or the HTTPS object store below for the entire roster. Each host needs outbound access only. Never expose the Docker socket.
+Weekly previews and both apply modes require [private GitHub repositories](GITHUB-FLEET.md) for the complete roster. Each host needs outbound access only. Never expose the Docker socket.
 
 #### 🐙 GitHub storage
 
-Follow the [private fleet setup guide](GITHUB-FLEET.md) to enroll each engine with its own private repository, writer credential and six-hour timer. Repository names belong only in local enrollment files and the Actions roster secret. Keep the migration pause and explicit rollback pins in place.
+Follow the [private fleet setup guide](GITHUB-FLEET.md) to enroll each engine with its own private repository, writer credential and six-hour timer. Repository names belong only in local enrollment files and the Actions roster secret. Keep explicit rollback pins in place.
 
-#### 🌐 Generic HTTPS storage
+#### 🌐 Generic HTTPS storage for local preview only
 
 Use a private object store with bearer-authenticated PUT and GET on a separate path for each engine. Keep it disabled until storage and the complete roster are available.
 
@@ -111,10 +112,10 @@ python3 scripts/utilities/relay-image-protection.py |
     --key /etc/relay-report/signing --endpoint /etc/relay-report/upload.json
 ```
 
-4. In Actions secrets set `RELAY_FLEET_ROSTER` to a JSON array with one object per engine. Each object needs `engine_id_sha256`, `public_key` (without comment), `url` and a separate read-only `token`. Then set Actions variable `RELAY_FLEET_ENGINE_COUNT` to the independently confirmed number of engines.
-5. Run `rebuild-plan`. Missing, duplicate, future, expired or invalid reports stop the preview. The runner combines verified identities with existing protection in a temporary policy. Raw reports and credentials stay out of the uploaded artifacts. Preview artifacts still contain protected image digests.
+4. For a local `fleet_reports.py preview`, supply `RELAY_FLEET_ROSTER` privately as a JSON array with one object per engine. Each object needs `engine_id_sha256`, `public_key` (without comment), `url` and a separate read-only `token`.
+5. Supply the independently confirmed count via `--expected`, the owner via `--owner`, the tracked policy via `--policy` and a new private file via `--output`.
 
-With the count unset, previews use the tracked policy. Signed reports never certify dormant deployments, renew the tracked review date or authorize deletion. With the count set, both workflow apply paths stay blocked even if someone changes the pause.
+This local preview cannot authorize deletion. Do not replace the workflow’s private GitHub roster with these entries.
 
 ### 📋 Prepare a fleet-review proposal
 
@@ -132,7 +133,7 @@ git diff --no-index build/registry-retention.json /tmp/registry-retention-propos
 
 Use the actual engine count and reports from the current collector. The helper rejects missing, duplicate, empty, future or more-than-seven-day-old inventories. It uses the **oldest observation** as the review timestamp, so rerunning it cannot renew stale evidence. Reports cover containers, including stopped ones; separately required rollback images must already be protected in the input policy before confirming coverage. Existing digest protection, migration windows and automatic settings remain intact. The helper creates a new proposal file, never overwrites the tracked policy, contacts no registry and deletes nothing.
 
-Review and copy the proposal into the tracked policy only after confirming its evidence. Keep raw reports outside the repository. The existing automatic workflow continues to wait safely until all review and notice requirements pass; the helper does not bypass them or publish a notice.
+Review the proposal and copy only the extra protected identities you need into the policy. Keep raw reports outside the repository. The local seven-day review window is separate from the live workflow’s 12-hour limit.
 
 The policy also explicitly protects the original release's stable and edge parent indexes, identified by comparing their architecture config IDs with the retained release archive. These digest entries are rollback protection, not a release-version setting. Keep them until their retirement is separately reviewed; replacing a public version tag does not retire these protected copies.
 
@@ -151,8 +152,9 @@ A complete deployment review covers the maintainer's known fleet; it cannot disc
 1. Open **Actions → 🗑️🧹 → Run workflow**, select `main`, choose `rebuild-plan` and run it.
 2. Check the run summary and `automatic-gate.json` in the **rebuild-retention** artifact for the notice deadline and fleet review status. Review `rebuild-retention.json` for the protection graphs, original-release IDs and eligible deletion targets.
 3. Compare `eligible_count`, `batch_roots` and `deferred_count` per registry. The default batch selects one root per registry, with at most five manifests per root on average. Shared children stay protected while another parent needs them. Deferred items are reconsidered from scratch. Stop here while paused.
-4. After resuming through a reviewed policy change, obtain a **new** preview. Confirm fresh fleet coverage, then select `rebuild-apply` with that preview’s `plan_sha256`. A changed publication, policy, retained graph, package inventory or release record invalidates confirmation.
-5. Inspect the saved removal evidence and verify retained image pulls from both registries. Retired digests become unavailable to pull; running containers alone do not prove a future pull will work.
+4. [Rehearse offline recovery](#-rehearse-recovery-before-any-retirement). Confirm the owner has granted package administration to the workflow for GHCR and the Docker Hub credential allows deletion. Check the retention period and storage quota. **The recovery artifact includes full image layers from the public registries and the preview. Anyone with Actions artifact read access can download them.** Only opt in if this visibility is acceptable.
+5. To authorize the next eligible scheduled run, set **Settings → Secrets and variables → Actions → Variables → `RELAY_RETENTION_ENABLED`** to `true`. An already mature notice can allow cleanup on the next daily check. `automatic-run` runs that check immediately. For manual `rebuild-apply`, obtain a new enabled `rebuild-plan` and supply its `plan_sha256`. A refreshed report or changed plan requires a new preview.
+6. For each batch the job uploads `registry-recovery-<run>-<attempt>` for up to 90 days, downloads it and restores both registries’ selected graphs offline before starting the durable deletion record. Inspect confirmed removals and verify retained pulls. Keep independent backups for longer-term recovery.
 
 GitHub release notes, source tags and uploaded assets are preserved. They are not backups of container layer data.
 

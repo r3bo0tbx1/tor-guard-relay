@@ -35,7 +35,7 @@ Current source version: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->.
 | ⚙️ Validated atomic config changes | Mounted torrc remains authoritative; generated config follows ENV | [Deployment](docs/DEPLOYMENT.md) |
 | 🔐 Encrypted complete recovery | Authenticate config/includes, keys and state before staged restore | [Backup](docs/BACKUP.md) |
 | 📊 Host inventory and metrics | Observe a fleet without exposing a metrics listener | [Monitoring](docs/MONITORING.md) |
-| 🔏 Signed fleet reports | Protect deployed images in registry previews using private GitHub storage | [Fleet setup](docs/GITHUB-FLEET.md) |
+| 🔏 Signed fleet reports | Protect deployed images during registry previews and cleanup | [Fleet setup](docs/GITHUB-FLEET.md) |
 | 🏗️ Build-once release gates | Validate all four candidates before promoting their exact images | [Release process](scripts/release/README.md) |
 | 🛡️ Independent security updates | Reviewed Lyrebird pins, direct/indirect Go fixes and six-hour read-only scans | [Security policy](SECURITY.md) |
 
@@ -360,7 +360,7 @@ docker exec tor-relay health | jq .
 - ✅ **Weekly security rebuilds** via GitHub Actions
 - ✅ **Docker Compose templates** for single/multi-relay
 - ✅ **Cosmos Cloud support** with one-click deploy
-- 🛡️ **Registry Maintenance:** [Weekly retention previews](docs/REGISTRY-RETENTION.md) protect current, original-release, rollback and deployed images. Manual and automatic deletion are paused during migration.
+- 🛡️ **Registry Maintenance:** [Weekly previews and opt-in cleanup](docs/REGISTRY-RETENTION.md) protect current, original-release, rollback and deployed images. Cleanup requires fresh signed fleet reports and a verified recovery copy for each batch.
 
 ### Developer Experience
 - ✅ Comprehensive documentation (8 guides)

@@ -21,7 +21,9 @@ permissions:
 jobs:
   automatic-gate:
     name: ⏳ Check the published notice and cleanup interval
-    if: github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run' || inputs.operation == 'rebuild-apply'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run' || inputs.operation == 'rebuild-apply')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,12 +39,16 @@ jobs:
           persist-credentials: false
       - name: ⏳ Verify notice publication, interval and deployment protection
         id: gate
-        env:
+        env: &fleet_environment
+          RELAY_FLEET_ENGINE_COUNT: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
+          RELAY_FLEET_ROSTER: ${{ secrets.RELAY_FLEET_ROSTER }}
+          RELAY_FLEET_READ_TOKEN: ${{ secrets.RELAY_FLEET_READ_TOKEN }}
+          RELAY_RETENTION_ENABLED: ${{ vars.RELAY_RETENTION_ENABLED }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           REGISTRY_RETIREMENT_NOTICE_URL: ${{ vars.REGISTRY_RETIREMENT_NOTICE_URL }}
         run: |
-          python3 scripts/release/automatic-retention.py --repository "$REPOSITORY" \
+          python3 scripts/release/automatic-retention.py --fleet --repository "$REPOSITORY" \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-gate.json
       - name: 📎 Retain the eligibility result
         if: always()
@@ -53,17 +59,16 @@ jobs:
           retention-days: 90
       - name: 🚦 Report blocked or interrupted retirement
         if: >-
-          (vars.RELAY_FLEET_ENGINE_COUNT != '' && steps.gate.outputs.due == 'true') ||
           steps.gate.outputs.state == 'interrupted' || steps.gate.outputs.state == 'blocked' ||
           (github.event_name == 'workflow_dispatch' && steps.gate.outputs.due != 'true')
         run: |
-          echo "::error::No registry deletions authorized. Check the gate summary. Signed fleet reports support previews only."
+          echo "::error::No registry deletions authorized. Check the gate summary."
           exit 1
   automatic-apply:
     name: 🧹 Automatic retirement after the notice window
     needs: automatic-gate
     if: >-
-      github.ref == 'refs/heads/main' && inputs.operation != 'rebuild-apply' &&
+      github.ref == 'refs/heads/main' && needs.automatic-gate.result == 'success' &&
       needs.automatic-gate.outputs.due == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -90,9 +95,15 @@ jobs:
           persist-credentials: false
       - name: ⏳ Recheck eligibility after acquiring the lock
         id: gate
+        env: *fleet_environment
         run: |
-          python3 scripts/release/automatic-retention.py --repository "$REPOSITORY" \
+          python3 scripts/release/automatic-retention.py --fleet --repository "$REPOSITORY" \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-gate.json
+      - name: 🚦 Stop if authorization changed while waiting for the lock
+        if: steps.gate.outputs.due != 'true'
+        run: |
+          echo "::error::Cleanup is no longer authorized. Review the updated gate summary."
+          exit 1
       - name: 🧰 Install verified registry client
         if: steps.gate.outputs.due == 'true'
         run: |
@@ -132,10 +143,21 @@ jobs:
       - name: 🔎 Generate the fresh protected deletion plan
         if: steps.gate.outputs.due == 'true'
         id: preview
+        env: *fleet_environment
         run: |
-          python3 scripts/release/prune-rebuilds.py --owner "$OWNER" --catalog retention-builds.json \
+          python3 scripts/release/prune-rebuilds.py --fleet --owner "$OWNER" --catalog retention-builds.json \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-retention-preview.json
           python3 -c 'import json,os; p=json.load(open("automatic-retention-preview.json")); open(os.environ["GITHUB_OUTPUT"], "a").write("sha256=" + p["plan_sha256"] + "\n")'
+      - name: 🔎 Require the exact manual preview when requested
+        if: steps.gate.outputs.due == 'true' && inputs.operation == 'rebuild-apply'
+        env:
+          REVIEWED: ${{ inputs.plan_sha256 }}
+          ACTUAL: ${{ steps.preview.outputs.sha256 }}
+        run: |
+          [[ "$REVIEWED" =~ ^[a-f0-9]{64}$ && "$REVIEWED" == "$ACTUAL" ]] || {
+            echo "::error::Plan changed. Review a fresh rebuild-plan."
+            exit 1
+          }
       - name: 📎 Save the exact intent before any registry deletion
         if: steps.gate.outputs.due == 'true'
         uses: actions/upload-artifact@v7.0.2
@@ -145,14 +167,40 @@ jobs:
             automatic-gate.json
             automatic-retention-preview.json
           retention-days: 90
-      - name: 🧹 Apply automatic retirement
+      - name: 📦 Back up both proposed batches and rehearse recovery
         if: steps.gate.outputs.due == 'true'
-        env:
-          PLAN_SHA256: ${{ steps.preview.outputs.sha256 }}
         run: |
-          python3 scripts/release/prune-rebuilds.py --owner "$OWNER" --catalog retention-builds.json \
+          python3 scripts/release/registry_recovery.py --owner "$OWNER" --preview automatic-retention-preview.json \
+            --directory "$RUNNER_TEMP/retention-oci"
+          cp automatic-retention-preview.json "$RUNNER_TEMP/retention-oci/preview.json"
+      - name: 📎 Preserve recovery layouts before any deletion
+        id: backup
+        if: steps.gate.outputs.due == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: registry-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retention-oci
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+      - name: 📥 Retrieve the independent recovery copy
+        if: steps.gate.outputs.due == 'true' && steps.backup.outputs.artifact-id != ''
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ steps.backup.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/recovery-readback
+      - name: 🧹 Revalidate both registries, offline recovery and fleet before removal
+        if: steps.gate.outputs.due == 'true'
+        env: *fleet_environment
+        run: |
+          set -euo pipefail
+          cmp automatic-retention-preview.json "$RUNNER_TEMP/recovery-readback/preview.json"
+          PLAN_SHA256=$(python3 -c 'import json; print(json.load(open("automatic-retention-preview.json"))["plan_sha256"])')
+          python3 scripts/release/prune-rebuilds.py --fleet --owner "$OWNER" --catalog retention-builds.json \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json \
-            --output automatic-retention-result.json --apply --automatic --confirm-plan "$PLAN_SHA256"
+            --recovery-dir "$RUNNER_TEMP/recovery-readback" --output automatic-retention-result.json \
+            --apply --automatic --confirm-plan "$PLAN_SHA256"
       - name: 📎 Retain the result and preservation evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -184,21 +232,17 @@ jobs:
     concurrency:
       group: registry-publishing
       cancel-in-progress: false
-    steps: &rebuild_retention_steps
+    steps:
       - name: 📥 Check out reviewed retention policy
         uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ inputs.operation == 'rebuild-apply' && 'main' || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: ⏳ Show notice and fleet readiness alongside the preview
-        if: inputs.operation != 'rebuild-apply'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPOSITORY: ${{ github.repository }}
-          REGISTRY_RETIREMENT_NOTICE_URL: ${{ vars.REGISTRY_RETIREMENT_NOTICE_URL }}
+        env: *fleet_environment
         run: |
-          python3 scripts/release/automatic-retention.py --repository "$REPOSITORY" \
+          python3 scripts/release/automatic-retention.py --fleet --repository "$REPOSITORY" \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-gate.json
       - name: 🧰 Install verified registry client
         run: |
@@ -238,36 +282,12 @@ jobs:
           python3 scripts/release/collect-retention-builds.py --repository "$REPOSITORY" \
             --readiness retention-readiness.json --current retention-publication/published-manifests.json \
             --output retention-builds.json
-      - name: 🛡️ Verify signed fleet reports for the paused preview
-        if: inputs.operation != 'rebuild-apply' && vars.RELAY_FLEET_ENGINE_COUNT != ''
-        env:
-          RELAY_FLEET_ROSTER: ${{ secrets.RELAY_FLEET_ROSTER }}
-          RELAY_FLEET_READ_TOKEN: ${{ secrets.RELAY_FLEET_READ_TOKEN }}
-          EXPECTED: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
-          OWNER: ${{ github.repository_owner }}
+      - name: 🛡️ Verify signed fleet reports and preview both registries
+        env: *fleet_environment
         run: |
-          umask 077
-          python3 scripts/release/fleet_reports.py preview --owner "$OWNER" --expected "$EXPECTED" \
-            --policy build/registry-retention.json --output "$RUNNER_TEMP/fleet-preview.json"
-      - name: 🧹 Preview rebuild retention or apply an unchanged reviewed plan
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
-          OPERATION: ${{ inputs.operation }}
-          FLEET_COUNT: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
-          PLAN_SHA256: ${{ inputs.plan_sha256 }}
-          REGISTRY_RETIREMENT_NOTICE_URL: ${{ vars.REGISTRY_RETIREMENT_NOTICE_URL }}
-        run: |
-          set -euo pipefail
-          args=()
-          policy=build/registry-retention.json
-          if [ "$OPERATION" = rebuild-apply ]; then
-            args+=(--apply --confirm-plan "$PLAN_SHA256")
-          elif [ -n "$FLEET_COUNT" ]; then
-            policy="$RUNNER_TEMP/fleet-preview.json"
-          fi
-          python3 scripts/release/prune-rebuilds.py --owner "$OWNER" --catalog retention-builds.json \
-            --policy "$policy" --legacy build/retired-image-builds.json --output rebuild-retention.json "${args[@]}"
+          python3 scripts/release/prune-rebuilds.py --fleet --owner "$GITHUB_REPOSITORY_OWNER" \
+            --catalog retention-builds.json --policy build/registry-retention.json \
+            --legacy build/retired-image-builds.json --output rebuild-retention.json
       - name: 📎 Retain protection, preview and deletion evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -310,24 +330,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release/retention_archive.py
-  rebuild-apply:
-    name: 🧹 Apply verified rebuild retention
-    needs: automatic-gate
-    if: >-
-      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
-      inputs.operation == 'rebuild-apply' && needs.automatic-gate.outputs.due == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      actions: read
-      issues: read
-      packages: write
-      deployments: write
-    concurrency:
-      group: registry-publishing
-      cancel-in-progress: false
-    steps: *rebuild_retention_steps
   inventory:
     name: 🗂️ Review registry retention
     if: inputs.operation == 'inventory' || github.event.schedule == '43 5 * * 1'
