@@ -4,6 +4,11 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ## [Unreleased]
 
+### 🛡️ Fleet protection preview
+
+- Verify signed, outbound Docker inventories from enrolled engines during opt-in registry previews. Keep existing pins and require separate operator review.
+- Add a local OCI backup and offline restoration check for both registries' proposed retirement batches. Keep deletion paused.
+
 ### 🛡️ Workflow reliability and registry retention
 
 - Align PR validation and both security jobs on Node 26 and check the Renovate engine range for each runtime.
