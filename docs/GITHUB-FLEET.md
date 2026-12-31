@@ -1,6 +1,6 @@
 # 🔏 Signed fleet reports on GitHub
 
-Each Linux host sends a signed Docker inventory every six hours. The [🗑️🧹 retention preview](REGISTRY-RETENTION.md) reads the enrolled reports, verifies each engine and adds its image IDs to the existing protections. The workflow keeps deletion paused. It never connects to your servers.
+Each Linux host sends a signed Docker inventory every six hours. [🗑️🧹 Registry retention](REGISTRY-RETENTION.md) verifies the reports and adds their image IDs to the existing protections. The workflow never connects to your servers. Deletion requires a separate opt-in.
 
 ## 1. 🐙 Prepare private storage
 
@@ -64,9 +64,13 @@ In **tor-guard-relay → Settings → Secrets and variables → Actions**, set b
 
 Each roster object contains exactly `slot`, `github_repository`, `engine_id_sha256` and `public_key`. Use the objects obtained directly on the servers. Do not trust keys copied from an uploaded report. Keep the roster secret even though it contains no private keys.
 
-Run **Actions → 🗑️🧹 → Run workflow → main → rebuild-plan**. Expect **Verified all enrolled engine reports** and a paused preview. Inspect the oldest observation and protected graphs. Public workflow artifacts may include protected image digests. The raw reports and roster stay out of those artifacts.
+Leave `RELAY_RETENTION_ENABLED` unset. Run **Actions → 🗑️🧹 → Run workflow → main → rebuild-plan**. Expect **Verified all enrolled engine reports** and a paused preview. Inspect the oldest observation and protected graphs. Public workflow artifacts include image digests. The raw reports and roster stay out of those artifacts.
 
-Missing, invalid, duplicate, future or more-than-seven-day-old evidence stops the preview. With the engine count unset, previews use the tracked policy. Neither mode authorizes deletion. Keep [issue #127](https://github.com/r3bo0tbx1/tor-guard-relay/issues/127) open. Inventory files contain no OCI layers. Use [independent recovery storage](REGISTRY-RETENTION.md) for image backups.
+The workflow requires a complete GitHub roster, reader and independent count. Missing, invalid, duplicate, future or more-than-12-hour-old reports stop the workflow. Even a normal timer refresh changes the signed snapshot and requires a fresh plan. Never reduce the count to work around an offline engine.
+
+Keep each inventory signing key on its own server. Only the public key belongs in the roster. Leave these keys out of your personal GitHub signing and authentication settings. The runner verifies the report signature directly against the roster.
+
+Before enabling cleanup, account for dormant deployments and rollback digests separately. Keep [issue #127](https://github.com/r3bo0tbx1/tor-guard-relay/issues/127) open. Follow the [activation and recovery procedure](REGISTRY-RETENTION.md#-review-and-apply-through-github) and review the visibility of the recovery artifact.
 
 ## 4. 🔧 Maintenance
 

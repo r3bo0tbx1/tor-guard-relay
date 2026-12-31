@@ -1,6 +1,7 @@
 """Rehearse three enrolled hosts with temporary keys, Docker fixtures and no network."""
 import base64
 import copy
+from datetime import timedelta
 import io
 import json
 import os
@@ -119,6 +120,62 @@ class GitHubFleetTests(unittest.TestCase):
 
     def preview(self, roster):
         return fleet.preview(self.policy, roster, 3, OWNER, NOW)
+
+    def guard(self, roster, enabled='true', **settings):
+        env = dict(RELAY_FLEET_ENGINE_COUNT='3', RELAY_FLEET_ROSTER=json.dumps(roster),
+                   RELAY_FLEET_READ_TOKEN='reader', RELAY_RETENTION_ENABLED=enabled)
+        env.update(settings)
+        with mock.patch.dict(os.environ, env):
+            guard = fleet.FleetGuard(self.policy, OWNER)
+            self.assertNotIn('RELAY_FLEET_ROSTER', os.environ)
+            self.assertNotIn('RELAY_FLEET_READ_TOKEN', os.environ)
+            return guard
+
+    def test_live_authorization_preserves_pins_and_requires_both_switches(self):
+        hosts = [self.enroll(slot) for slot in EXPECTED]
+        for host in hosts:
+            fleet.send_github(*host)
+        roster = [host[1] for host in hosts]
+        self.assertTrue(self.guard(roster).snapshot(NOW)['deletion_paused'])
+        self.policy['deletion_paused'] = False
+        for setting in ('', 'false', 'TRUE', '1'):
+            self.assertTrue(self.guard(roster, setting).snapshot(NOW)['deletion_paused'])
+        guard = self.guard(roster)
+        plan = guard.snapshot(NOW)
+        self.assertFalse(plan['deletion_paused'])
+        self.assertTrue(plan['deployment_review_complete'])
+        self.assertEqual(len(plan['protected_image_ids']), 6)
+        self.assertIn(digest('rollback'), plan['protected_digests'])
+        self.assertFalse(self.policy['deployment_review_complete'])
+        self.assertNotIn(OWNER + '/', json.dumps(plan))
+        self.assertNotIn('ssh-ed25519', json.dumps(plan))
+        guard.recheck(plan, NOW + timedelta(hours=12))
+        with self.assertRaisesRegex(ValueError, '12 hours'):
+            guard.recheck(plan, NOW + timedelta(hours=12, seconds=1))
+        hosts[1][0]['observed_at'] = (NOW + timedelta(seconds=1)).isoformat()
+        hosts[1][0]['protected_image_ids'].append(digest('rollback-added'))
+        fleet.send_github(*hosts[1])
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            guard.recheck(plan, NOW + timedelta(seconds=2))
+
+    def test_no_live_fallback_to_stored_review_or_alternate_identity(self):
+        self.policy.update(deletion_paused=False, deployment_review_complete=True, deployment_reviewed_at=NOW.isoformat())
+        hosts = [self.enroll(slot) for slot in EXPECTED]
+        for host in hosts:
+            fleet.send_github(*host)
+        roster = [host[1] for host in hosts]
+        for invalid in ({'RELAY_FLEET_ENGINE_COUNT': ''}, {'RELAY_FLEET_ENGINE_COUNT': '2'},
+                        {'RELAY_FLEET_READ_TOKEN': ''}, {'RELAY_FLEET_ROSTER': 'bad'},
+                        {'RELAY_FLEET_ROSTER': '[{"url":"https://example.invalid"}]'}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.guard(roster, **invalid).snapshot(NOW)
+        swapped = copy.deepcopy(roster)
+        swapped[0]['public_key'], swapped[1]['public_key'] = swapped[1]['public_key'], swapped[0]['public_key']
+        with self.assertRaisesRegex(ValueError, 'verification failed'):
+            self.guard(swapped).snapshot(NOW)
+        self.contents.files.pop(roster[-1]['github_repository'])
+        with self.assertRaisesRegex(ValueError, 'verification failed'):
+            self.guard(roster).snapshot(NOW)
 
     def test_create_refresh_and_read_all_three(self):
         hosts = [self.enroll(slot) for slot in ('01', '02', '03')]

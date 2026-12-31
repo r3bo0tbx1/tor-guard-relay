@@ -74,14 +74,38 @@ class RecoveryTests(unittest.TestCase):
                 refs.extend(['--ref', image])
             client.run('index', 'create', ref, *refs)
             root = client.run('image', 'digest', ref)
-            layout = work / ('hub-' + root[7:])
-            (work / 'local').rename(layout)
             rows = [{'registry': name, 'batch_roots': [], 'manifest_targets': [], 'package_targets': []}
                     for name in ('fixture/onion-relay', 'ghcr.io/fixture/onion-relay')]
             rows[0].update(batch_roots=[root], manifest_targets=[root])
-            plan = dict(registries=rows, plan_sha256='a' * 64, completed=False, deletion_paused=True)
+            rows[1].update(batch_roots=[root], package_targets=[dict(digest=root, id=25, tags=[])])
+            plan = dict(registries=rows, plan_sha256='a' * 64, completed=False, deletion_paused=False)
+            sources = {row['registry'] + '@' + root for row in rows}
+
+            def local_copy(*args):
+                if args[:2] == ('image', 'copy') and not args[-2].startswith('ocidir://'):
+                    sources.remove(args[-2])
+                    args = (*args[:-2], ref, args[-1])
+                self.assertTrue(args[-1].startswith('ocidir://'))
+                return client.run(*args)
+
+            upload = work / 'upload'
+            with mock.patch.object(recovery, 'Client') as transport:
+                transport.return_value.run.side_effect = local_copy
+                recovery.recover(plan, upload, 'fixture')
+            self.assertFalse(sources)
+            archive = shutil.make_archive(str(work / 'recovery'), 'zip', upload)
+            work = work / 'download'
+            shutil.unpack_archive(archive, work)
+            layout = work / ('hub-' + root[7:])
             result = recovery.recover(plan, work, 'fixture', offline=True)
+            self.assertEqual(len(result['restored']), 2)
             self.assertEqual(result['restored'][0]['digest'], root)
+            with self.assertRaisesRegex(ValueError, 'unapplied'):
+                recovery.recover(dict(plan, interrupted=True), work, 'fixture', offline=True)
+            rows[1]['package_targets'].append(dict(digest=digest('uncovered'), id=26, tags=[]))
+            with self.assertRaisesRegex(ValueError, 'Incomplete recovery'):
+                recovery.recover(plan, work, 'fixture', offline=True)
+            rows[1]['package_targets'].pop()
             doc = json.loads((layout / 'blobs/sha256' / root[7:]).read_bytes())
             self.assertEqual(len(doc['manifests']), 2)
             child = json.loads((layout / 'blobs/sha256' / doc['manifests'][1]['digest'][7:]).read_bytes())
