@@ -21,7 +21,7 @@ permissions:
 jobs:
   automatic-gate:
     name: ⏳ Check the published notice and cleanup interval
-    if: github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run'
+    if: github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run' || inputs.operation == 'rebuild-apply'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,10 +51,19 @@ jobs:
           name: automatic-retention-gate
           path: automatic-gate.json
           retention-days: 90
+      - name: 🚦 Report blocked or interrupted retirement
+        if: >-
+          steps.gate.outputs.state == 'interrupted' || steps.gate.outputs.state == 'blocked' ||
+          (github.event_name == 'workflow_dispatch' && steps.gate.outputs.due != 'true')
+        run: |
+          echo "::error::No registry deletions authorized. Check the retention gate summary."
+          exit 1
   automatic-apply:
     name: 🧹 Automatic retirement after the notice window
     needs: automatic-gate
-    if: needs.automatic-gate.outputs.due == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' && inputs.operation != 'rebuild-apply' &&
+      needs.automatic-gate.outputs.due == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -162,7 +171,7 @@ jobs:
           if [ -n "${REGCTL_CONFIG:-}" ]; then rm -f -- "$REGCTL_CONFIG"; fi
   rebuild-retention:
     name: 🛡️ Preserve deployed images and review old rebuilds
-    if: github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan'
+    if: github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -257,9 +266,38 @@ jobs:
         if: always()
         run: |
           if [ -n "${REGCTL_CONFIG:-}" ]; then rm -f -- "$REGCTL_CONFIG"; fi
+  archive-evidence:
+    name: 📚 Preserve verified publication identities
+    needs: rebuild-retention
+    if: github.ref == 'refs/heads/main' && github.event.schedule == '43 5 * * 1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      deployments: write
+    concurrency:
+      group: registry-evidence
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: 📥 Read this run's successful preview
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: rebuild-retention
+          path: ${{ runner.temp }}/retention-preview
+      - name: 🧾 Archive publication and audit IDs with exact digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/retention_archive.py
   rebuild-apply:
     name: 🧹 Apply verified rebuild retention
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rebuild-apply'
+    needs: automatic-gate
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      inputs.operation == 'rebuild-apply' && needs.automatic-gate.outputs.due == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:

@@ -4,6 +4,12 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ## [Unreleased]
 
+### 🛡️ Workflow reliability and registry retention
+
+- Align PR validation and both security jobs on Node 26 and check the Renovate engine range for each runtime.
+- Pause manual and automated deletion during migration. Keep weekly previews and report stale fleet protection separately from the notice deadline.
+- Archive verified publication identities after successful weekly previews. Limit cleanup to one graph per registry by default, preserve shared architecture images and record each request and confirmation for reconciliation.
+
 ### 🧅 Tor 0.4.9.16 source update
 
 - Verify the automated update path through the reviewed Tor 0.4.9.16 source pin. A validated rebuild can refresh the existing v2.2.1 image tags while retaining the original Git release tag and evidence.

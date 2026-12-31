@@ -8,7 +8,9 @@ This cleanup targets reviewed old **registry image manifests in Docker Hub and G
 
 ## 🧭 Preview first
 
-The **🗑️🧹** workflow keeps its weekly inventory and preview. Automatic deletion is enabled in `build/registry-retention.json`, with a separate daily eligibility check. It can run cleanup **at most once every 14 days**, and the first cleanup waits for **14 full days after the public notice**. Merging does not start the clock. Applying also requires complete deployment protection and a review timestamp within the last seven days. A missing, incomplete or expired review blocks deletion.
+**⏸️ Deletion is paused during migration.** The [retention policy](../build/registry-retention.json) sets `deletion_paused` to `true`. Both manual and automatic deletion require an explicit `false`. Keep the pause in place until current fleet coverage and independent image recovery have been tested. Merging this change, refreshing an inventory or waiting longer cannot lift it.
+
+The **🗑️🧹** workflow continues its weekly inventory and preview, plus a daily eligibility check. The public notice must be at least 14 days old. After a batch, the next one must wait at least 14 days. The fleet review must cover all known deployments and be no more than seven days old.
 
 ```mermaid
 flowchart TD
@@ -17,7 +19,9 @@ flowchart TD
     Evidence --> Protect["🛡️ Current tags + two recent builds + deployed images"]
     Protect --> Preview["🗂️ Preview eligible old manifest graphs"]
     Preview --> Review["⏳ Published notice + 14 days + fresh deployment coverage"]
-    Review --> Intent["📋 Exact plan SHA256 + durable cleanup intent"]
+    Review --> Pause{"⏸️ Deletion paused?"}
+    Pause -->|Yes| Report["📎 Preview only"]
+    Pause -->|No| Intent["📋 Exact plan SHA256 + durable cleanup intent"]
     Intent --> Recheck["🔍 Recheck tags, package IDs and retained images"]
     Recheck --> Remove["🧹 Remove only verified superseded manifests"]
     Remove --> Verify["✅ Retained graphs and release assets unchanged"]
@@ -36,19 +40,29 @@ flowchart TD
 
 Both registries are planned before any mutation. Publication and maintenance share the registry mutation lock. Apply requires the SHA256 from an unchanged preview, a complete deployment review within seven days, live package metadata and unchanged tag/manifest/config identities. New tags or package versions abort removal. Retained layers must exist before and after cleanup. Docker Hub reference/access errors stop the operation; the helper never forces deletion or deletes blobs directly. Evidence records each request before sending it, then marks completed removals. A timed-out request can still complete asynchronously; reconcile its exact digest before another apply.
 
-## ⏳ Enable the published notice clock
+## ⏳ Keep the published notice valid
 
-1. After merging, copy [the notice](REGISTRY-RETIREMENT-NOTICE.md) into a **public issue in this repository**, published by a maintainer. Keep its `registry-retirement-policy-sha256` line intact and the issue open. The marker binds the notice to the reviewed retention rules and exact [legacy digest list](../build/retired-image-builds.json).
+1. Keep [issue #127](https://github.com/r3bo0tbx1/tor-guard-relay/issues/127) open and preserve the `registry-retirement-policy-sha256` line. The [notice](REGISTRY-RETIREMENT-NOTICE.md) binds the rules and [legacy digest list](../build/retired-image-builds.json). Reuse the existing issue while the contract is unchanged.
 2. In **Settings → Secrets and variables → Actions → Variables**, set `REGISTRY_RETIREMENT_NOTICE_URL` to that issue's URL. This is a public URL, not a secret or a credential.
-3. Refresh the complete fleet inventory and `deployment_reviewed_at` near the deadline. The seven-day review requirement still applies: a 14-day-old approval cannot authorize deletion. Without fresh evidence the daily check reports a wait and skips deletion successfully.
+3. Collect fresh reports before any planned cleanup. Only update `deployment_reviewed_at` after reviewing the entire fleet, including stopped containers and rollback images.
 4. The daily check uses GitHub's issue creation/update timestamps in UTC. Notice edits restart the full window. A closed, foreign, bot-authored, untrusted or mismatched notice cannot authorize removal.
-5. At the first eligible daily check, the workflow rechecks eligibility under the publication lock, builds both live plans, saves the exact intent and applies only an unchanged plan. A successful run starts the next 14-day interval. `automatic-run` checks the same rules on demand and never bypasses the deadline.
+5. Once resumed, the workflow rechecks eligibility under the publication lock, builds both plans, saves the exact intent and applies only an unchanged plan. `automatic-run` checks the same rules on demand.
 
 The notice announces the rolling policy as well as the exact initial legacy list. Later recorded superseded rebuilds must satisfy the same 14-day image age and protection rules. Changing the legacy list or retention contract invalidates the notice marker; regenerate the notice with `scripts/release/automatic-retention.py --notice-draft` and publish the updated contract before continuing. Adding protected digests or refreshing an honest fleet review does not expand deletion authority or reset the notice contract.
 
-An apply with deletion targets creates a dedicated `registry-retention` deployment record **before the first registry deletion** and marks success only after retained graphs and release assets are verified. A plan with zero targets completes without starting a new 14-day interval. This is cleanup history, not a relay-server deployment; it contains only plan/revision/run identities. Records survive the 90-day artifact retention period. Failed, statusless or interrupted records block future automatic attempts, including workflow reruns. Reconcile every attempted digest using the retained result and live registry first; only then add the reviewed deployment ID to `automatic.acknowledged_failed_deployments`. Acknowledged attempts still observe the 14-day interval.
+A nonempty apply creates a `registry-retention` deployment record before deletion. It records each requested and confirmed Hub digest or GHCR package ID. A missing confirmation stops the batch. Check the live registry against the deployment statuses and result artifact before acknowledging any failed deployment ID in `automatic.acknowledged_failed_deployments`. Interrupted operations block retries, including reruns. Acknowledging an attempt still starts a 14-day wait. A plan with zero targets leaves the interval unchanged.
 
-Builds, PR validation and security monitoring retain their schedules. Only registry mutation shares the existing publication lock. The weekly preview continues while waiting for the notice window, and a missing notice/expired review is a successful waiting result rather than a failed CI check. The daily gate reports deployment-review readiness alongside the notice deadline, including when the notice window is still open. A green waiting gate does not mean deletion occurred. API, authentication, rate-limit, validation, security and preservation errors remain failures.
+**Reading the daily summary**
+
+| State | What to do |
+| --- | --- |
+| ⏸️ `paused` | Review the preview. Both apply paths are disabled. |
+| ⏳ `waiting` | Wait for the notice or interval deadline. |
+| 🚫 `blocked` | Check the notice and fleet evidence. |
+| ⚠️ `interrupted` | Reconcile the previous attempt before retrying. |
+| ✅ `ready` | Inspect the apply result for confirmed removals. |
+
+A scheduled pause produces a warning. Blocked or interrupted gates fail the daily run. A manual apply request fails whenever the gate is not ready. Build, PR validation and security monitoring schedules stay unchanged.
 
 Maintenance authenticates `regctl` directly for Docker Hub and GHCR, with passwords passed through stdin. An isolated temporary client configuration avoids dependence on Docker CLI credentials or credential helpers and is removed after the job. The artifact paths exclude this credential file. The existing publication, protection and exact-plan gates still apply after login.
 
@@ -108,15 +122,17 @@ A complete deployment review covers the maintainer's known fleet; it cannot disc
 
 1. Open **Actions → 🗑️🧹 → Run workflow**, select `main`, choose `rebuild-plan` and run it.
 2. Check the run summary and `automatic-gate.json` in the **rebuild-retention** artifact for the notice deadline and fleet review status. Review `rebuild-retention.json` for the protection graphs, original-release IDs and eligible deletion targets.
-3. Confirm deployment protection is complete and fresh. Any policy change requires another preview.
-4. Select `rebuild-apply` and supply that preview's `plan_sha256`. Manual apply also respects the enabled notice/interval gates and records its cleanup intent; it cannot bypass the 14-day wait. A changed publication, policy, retained graph, package inventory or release record invalidates the confirmation.
+3. Compare `eligible_count`, `batch_roots` and `deferred_count` per registry. The default batch selects one root per registry, with at most five manifests per root on average. Shared children stay protected while another parent needs them. Deferred items are reconsidered from scratch. Stop here while paused.
+4. After resuming through a reviewed policy change, obtain a **new** preview. Confirm fresh fleet coverage, then select `rebuild-apply` with that preview’s `plan_sha256`. A changed publication, policy, retained graph, package inventory or release record invalidates confirmation.
 5. Inspect the saved removal evidence and verify retained image pulls from both registries. Retired digests become unavailable to pull; running containers alone do not prove a future pull will work.
 
 GitHub release notes, source tags and uploaded assets are preserved. They are not backups of container layer data.
 
 ## 📦 What this does and does not reclaim
 
-The collector uses reviewed successful publications with a later successful full audit and retained `published-manifests.json` evidence. A successful manual build that skipped promotion leaves the latest actual publication as the retention baseline. The original current-release `release-evidence.tar.gz` supplies the four protected config identities. New publication artifacts request 90 days of retention. Missing/expired/legacy text-only evidence never authorizes deletion.
+After each successful weekly preview, a separate job writes one `registry-evidence` GitHub deployment record per previously unrecorded verified publication, including historical runs whose artifacts are still available. It stores source, publication and audit IDs, timestamps, tags and exact manifest and config digests. It has no registry write credentials. Manual previews leave these records unchanged.
+
+The collector compares available publication artifacts with archived identities and rechecks successful publication and follow-up audit history, source ancestry and live registry identities. Missing history cannot authorize deletion. Inconsistent evidence stops planning. The latest publication still requires a fresh download of `published-manifests.json`, and the original release needs its `release-evidence.tar.gz`. These records contain metadata only. They cannot restore deleted image layers.
 
 The repository or organization retention limit can shorten the workflow's request. In **Settings → Actions → General**, set the check, workflow run, status, artifact and log retention period to 90 days, subject to the organization limit. Check the uploaded artifact's actual expiry; a seven-day cap cannot retain publication evidence through the 14-day image grace period. Changed settings apply to new evidence and do not recover expired artifacts. Keep the deletion gates intact if evidence is unavailable. See [GitHub's retention settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#configuring-the-retention-period-for-checks-workflow-runs-commit-statuses-artifacts-and-logs-in-your-repository).
 

@@ -64,6 +64,9 @@ def hash_json(value):
 
 
 def validate_policy(policy, now, apply=False):
+    limit = policy.get('max_graphs_per_registry', 1)
+    if type(limit) is not int or not 1 <= limit <= 5:
+        raise ValueError('Select one to five image graphs per registry')
     if (type(policy.get('keep_builds')) is not int or policy['keep_builds'] < 2
             or type(policy.get('grace_days')) is not int or policy['grace_days'] < 7
             or type(policy.get('deployment_review_complete')) is not bool):
@@ -78,6 +81,16 @@ def validate_policy(policy, now, apply=False):
         age = now - stamp(reviewed)
         if age < timedelta(0) or age > timedelta(days=7):
             raise ValueError('Deletion blocked: deployment review must be within the last seven days')
+
+
+def deployment_protection(policy, now):
+    result = {'reviewed_at': policy.get('deployment_reviewed_at'), 'ready': True,
+              'reason': 'Complete deployment protection was reviewed within seven days'}
+    try:
+        validate_policy(policy, now, apply=True)
+    except ValueError as error:
+        result.update(ready=False, reason=str(error))
+    return result
 
 
 def missing(error):
@@ -98,7 +111,7 @@ def visit_optional(graph, digest):
     return True
 
 
-def evidence_row(graph, row):
+def evidence_row(graph, row, source=None):
     if (row.get('variant') not in VARIANTS or set(row.get('architectures', {})) != set(ARCHES)
             or set(row.get('image_ids', {})) != set(ARCHES)):
         raise ValueError('Publication evidence must identify both architectures and image configs')
@@ -118,7 +131,10 @@ def evidence_row(graph, row):
         if manifest.get('config', {}).get('digest') != row['image_ids'][arch]:
             raise ValueError('Recorded image config differs from the registry')
         config = graph.configs[row['image_ids'][arch]]
-        version = config.get('config', {}).get('Labels', {}).get('org.opencontainers.image.version', '')
+        labels = config.get('config', {}).get('Labels', {})
+        if source is not None and labels.get('org.opencontainers.image.revision') != source:
+            raise ValueError('Recorded source revision differs from the registry')
+        version = labels.get('org.opencontainers.image.version', '')
         if config.get('architecture') != arch or not re.fullmatch(r'\d+\.\d+\.\d+' + ('-edge' if row['variant'] == 'edge' else ''), version):
             raise ValueError('Invalid recorded variant or architecture identity')
         versions.add(version.removesuffix('-edge'))
@@ -199,7 +215,7 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
         if len(rows) != 2 or {row['variant'] for row in rows} != set(VARIANTS):
             raise ValueError('Historical publication is incomplete')
         for row in rows:
-            roots = evidence_row(graph, row)
+            roots = evidence_row(graph, row, publication.get('source'))
             known.update(roots)
             entry = builds[row['variant']].setdefault(row['index_digest'], {'when': when, 'roots': roots})
             entry['when'] = max(entry['when'], when)
@@ -241,12 +257,25 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
                 for child in closure):
             retained.add(digest)
     protected = graph.closure(retained)
-    targets = candidate_graph - protected
+    eligible = candidate_graph - protected
+    children = {child for digest in eligible for child in graph.children(graph.manifests[digest])}
+    roots = sorted(eligible - children)
+    if graph.closure(roots) - protected != eligible:
+        raise ValueError('Cannot partition the candidate manifest graph safely')
+    limit = policy.get('max_graphs_per_registry', 1)
+    selected = roots[:limit]
+    deferred = graph.closure(roots[limit:]) - protected
+    targets = eligible - deferred
+    if len(targets) > limit * 5:
+        raise ValueError('Unexpectedly large image graph in the selected batch')
+    if packages is not None and not targets <= set(by_digest):
+        raise ValueError('Missing package versions in the selected batch')
     ordered = sorted(targets, key=lambda digest: (-len(graph.closure([digest])), digest))
     package_targets = [by_digest[digest] for digest in ordered if digest in by_digest]
     if any(item['tags'] for item in package_targets):
         raise ValueError('Rebuild retention must never delete a tagged package version')
     return {'registry': registry, 'keep_version': version, 'tag_inventory': tag_roots,
+            'eligible_count': len(eligible), 'batch_roots': selected, 'deferred_count': len(deferred),
             'protected': {'roots': tag_roots, 'manifests': {x: graph.manifests[x] for x in sorted(protected)}},
             'protected_configs': {manifest['config']['digest']: graph.configs[manifest['config']['digest']]
                                   for x, manifest in graph.manifests.items() if x in protected and manifest.get('config')},
@@ -269,7 +298,7 @@ def verify(client, report, packages=None):
             raise ValueError('Package inventory changed after preview')
 
 
-def apply_registry(client, report, packages=None, save=lambda: None):
+def apply_registry(client, report, packages=None, save=lambda: None, checkpoint=None):
     verify(client, report, packages)
     verify_layers(client, report)
     targets = report['package_targets'] if packages is not None else report['manifest_targets']
@@ -284,15 +313,28 @@ def apply_registry(client, report, packages=None, save=lambda: None):
         attempt = {'digest': digest, 'package_id': item['id'] if packages is not None else None, 'status': 'requested'}
         report['attempts'].append(attempt)
         save()
+        if checkpoint:
+            checkpoint(report['registry'], attempt)
         if packages is not None:
             packages.delete(item['id'])
-            report['removed_packages'].append(item)
         else:
             client.run('manifest', 'delete', report['registry'] + '@' + digest)
+        try:
+            client.manifest(report['registry'] + '@' + digest)
+        except sp.CalledProcessError as error:
+            if not missing(error):
+                raise
+        else:
+            raise ValueError('Deletion not yet confirmed. Reconcile before another request.')
+        if packages is not None:
+            report['removed_packages'].append(item)
+        else:
             report['removed_manifests'].append(digest)
+        verify(client, report, packages)
         attempt['status'] = 'completed'
         save()
-        verify(client, report, packages)
+        if checkpoint:
+            checkpoint(report['registry'], attempt)
     verify(client, report, packages)
     verify_layers(client, report)
     report['applied'] = True
@@ -338,20 +380,25 @@ def main():
     policy = json.loads(args.policy.read_text(encoding='utf-8'))
     catalog = json.loads(args.catalog.read_text(encoding='utf-8'))
     validate_policy(policy, now, args.apply)
+    if args.apply and policy.get('deletion_paused') is not False:
+        raise ValueError('Registry deletion is paused. Only read-only previews are available.')
     legacy = json.loads(args.legacy.read_text(encoding='utf-8')) if args.legacy else None
     automatic = None
     gate = None
-    if args.automatic or (args.apply and policy.get('automatic', {}).get('enabled')):
+    if args.automatic or args.apply:
         if not args.apply or legacy is None or args.ghcr_inventory:
             raise ValueError('Automatic policy apply requires a live exact legacy scope and --apply')
         automatic = load_automation()
-        gate = automatic.evaluate(args.owner + '/tor-guard-relay', policy, legacy,
-                                  os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''), now,
-                                  int(os.environ.get('GITHUB_RUN_ID', '0')))
-        if not gate['due']:
-            raise ValueError('Deletion blocked: ' + gate['reason'])
-    if args.apply and args.ghcr_inventory:
-        raise ValueError('Deletion requires live package inventory, never a saved snapshot')
+
+        def authorize():
+            decision = automatic.evaluate(args.owner + '/tor-guard-relay', policy, legacy,
+                                          os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''),
+                                          datetime.now(timezone.utc), int(os.environ.get('GITHUB_RUN_ID', '0')))
+            if not decision['due']:
+                raise ValueError('Deletion blocked: ' + decision['reason'])
+            return decision
+
+        gate = authorize()
 
     class SavedPackages:
         def versions(self):
@@ -371,23 +418,31 @@ def main():
     reports.reverse()
     fingerprint = hash_json({'policy': policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
                              'releases_before': before, 'registries': reports})
-    result = {'plan_sha256': fingerprint, 'deployment_review_complete': policy['deployment_review_complete'],
+    protection = deployment_protection(policy, now)
+    paused = policy.get('deletion_paused') is not False
+    result = {'plan_sha256': fingerprint, 'deployment_review_complete': protection['ready'],
+              'deployment_protection': protection, 'deletion_paused': paused,
               'releases_before': before, 'registries': reports, 'completed': False, 'automatic_gate': gate}
 
     def save():
-        args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8', newline='\n')
+        temp = args.output.with_suffix('.partial')
+        temp.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8', newline='\n')
+        temp.replace(args.output)
 
     save()
     print(f'Preview SHA256: {fingerprint}', flush=True)
     for report in reports:
-        print(f"{report['registry']}: {len(report['manifest_targets'])} manifests, {len(report['package_targets'])} package versions eligible", flush=True)
+        print(f"{report['registry']}: {report['eligible_count']} potential targets, "
+              f"{report['deferred_count']} deferred", flush=True)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
             summary.write(f"## 🛡️ Rebuild retention preview\n\nPlan SHA256: `{fingerprint}`\n\n")
-            summary.write(f"Deployment coverage verified: **{policy['deployment_review_complete']}**\n\n")
+            summary.write(f"Deployment coverage verified: **{protection['ready']}** · Deletion paused: **{paused}**\n\n")
+            summary.write(protection['reason'] + '\n\n')
             for report in reports:
                 count = len(report['manifest_targets']) + len(report['package_targets'])
-                summary.write(f"- {report['registry']}: {count} eligible manifests/package versions\n")
+                summary.write(f"- {report['registry']}: {report['eligible_count']} potential targets, "
+                              f"{count} in this batch, {report['deferred_count']} deferred\n")
             summary.write('\n📎 Review the protection graphs and limitations in the retained artifact before any removal.\n')
     if args.apply:
         confirm_plan(fingerprint, args.confirm_plan)
@@ -396,12 +451,23 @@ def main():
             verify_layers(client, report)
         deployment = None
         if automatic and any(report['manifest_targets'] or report['package_targets'] for report in reports):
+            if authorize() != gate:
+                raise ValueError('Retirement authorization changed during planning')
             deployment = automatic.start(repository, fingerprint, gate['contract_sha256'])
             result['cleanup_deployment_id'] = deployment
             save()
+
+        def checkpoint(registry, attempt):
+            if not deployment:
+                raise ValueError('Cannot delete without a durable retention record')
+            if attempt['status'] == 'requested':
+                validate_policy(policy, datetime.now(timezone.utc), apply=True)
+            automatic.checkpoint(repository, deployment, registry, attempt)
+
         try:
             for report in reports:
-                apply_registry(client, report, prune.Packages(report['registry']) if is_ghcr(report['registry']) else None, save)
+                packages = prune.Packages(report['registry']) if is_ghcr(report['registry']) else None
+                apply_registry(client, report, packages, save, checkpoint)
             result['releases_after'] = prune.release_snapshot(repository)
             if result['releases_after'] != before:
                 raise ValueError('GitHub release records or assets changed during cleanup')
@@ -409,7 +475,18 @@ def main():
             save()
             if deployment:
                 automatic.finish(repository, deployment, 'success')
+            outcome = 'completed' if deployment else 'clean'
+            print('Retention ' + outcome)
+            if os.environ.get('GITHUB_STEP_SUMMARY'):
+                with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+                    summary.write(f'\n## 🧹 Retirement · {outcome.upper()}\n')
+                    for report in reports:
+                        count = len(report['removed_packages']) + len(report['removed_manifests'])
+                        summary.write(f"- {report['registry']}: {count} verified removals\n")
         except Exception:
+            result['completed'] = False
+            result['interrupted'] = True
+            save()
             if deployment:
                 automatic.finish(repository, deployment, 'failure')
             raise

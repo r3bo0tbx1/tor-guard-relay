@@ -27,7 +27,7 @@ Renovate updates an existing open PR for the same dependency and major version. 
 
 Routine validator branches can be created on Mondays from 00:00 until 04:00 UTC. Existing open PRs remain eligible for updates and rebases between those windows. This reduces creation churn; it does not impose a strict one-PR-per-week limit if you merge during the window and another release becomes available. Received security alerts bypass the routine schedule and still require review. The rule does not delay Go, Alpine or source-pin updates.
 
-The validator's Node runtime follows its declared engine range. The pinned Renovate release supports Node `^24.22.3` or `^26.13.1`; CI currently uses Node 24, and the repository rule restricts validator updates to compatible Node 24 versions. Review the pin, runtime and compatibility rule together before changing that range. CI checks the rule against the actual installed validator package. Neither these updates nor the hosted bot patch a running relay.
+Validation and both security-watch cleanup jobs use Node 26. Renovate limits those workflows to `^26.13.1`. CI checks each runtime against the installed validator's engine range. Review the validator, workflow runtimes and compatibility rule together before a major upgrade. These tooling updates leave running relays unchanged.
 
 ---
 

@@ -1,6 +1,8 @@
 {
   "keep_builds": 2,
   "grace_days": 14,
+  "deletion_paused": true,
+  "max_graphs_per_registry": 1,
   "deployment_review_complete": true,
   "deployment_reviewed_at": "2026-10-10T09:03:03Z",
   "protected_digests": [

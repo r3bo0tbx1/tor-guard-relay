@@ -75,22 +75,26 @@ let checks = 0;
 function checked(message) { checks++; console.log(`✅ ${message}`); }
 
 GlobalConfig.set({ localDir: root });
-const workflow = '.github/workflows/validate.yml';
-const extractedActions = await extractActions(await readFile(workflow, 'utf8'), workflow, config);
-const nodeDependencies = extractedActions.deps.filter(dep => dep.depName === 'node');
-assert.equal(nodeDependencies.length, 1, 'Extract the validator runtime from the actual workflow');
-const nodeDependency = await evaluate({ ...config, ...nodeDependencies[0],
-  manager: 'github-actions', packageFile: workflow, updateType: 'major' });
 assert(semver.satisfies(process.versions.node, installed.engines.node), 'Run with a supported validator runtime');
-assert(nodeDependency.allowedVersions, 'Keep a compatibility constraint on the validator runtime');
-assert(semver.subset(nodeDependency.allowedVersions, installed.engines.node),
-  'Review the Node rule when the pinned validator changes its engines requirement');
-const nodeVersions = get(nodeDependencies[0].versioning ?? 'node');
-assert(nodeVersions.matches(process.versions.node, nodeDependency.allowedVersions));
-assert(!nodeVersions.matches('26.13.0', nodeDependency.allowedVersions),
-  'The unsupported Node 26 proposal must not be offered for this validator');
-checked('Actual workflow runtime updates stay within the pinned validator engine requirement');
-const otherNode = await evaluate({ ...config, ...nodeDependencies[0],
+for (const [file, count] of [['validate.yml', 1], ['security.yml', 2]]) {
+  const workflow = '.github/workflows/' + file;
+  const actions = await extractActions(await readFile(workflow, 'utf8'), workflow, config);
+  const runtimes = actions.deps.filter(dep => dep.depName === 'node');
+  assert.equal(runtimes.length, count, workflow);
+  for (const runtime of runtimes) {
+    const rule = await evaluate({ ...config, ...runtime,
+      manager: 'github-actions', packageFile: workflow, updateType: 'major' });
+    assert.equal(runtime.currentValue, '26', workflow);
+    assert.equal(rule.allowedVersions, '^26.13.1', workflow);
+    assert(semver.subset(rule.allowedVersions, installed.engines.node), workflow);
+    const versions = get(runtime.versioning ?? 'node');
+    assert(versions.matches(process.versions.node, rule.allowedVersions));
+    assert(!versions.matches('26.13.0', rule.allowedVersions));
+    assert(!versions.matches('27.0.0', rule.allowedVersions));
+  }
+  checked(workflow + ' uses the supported validator runtime for every Node step');
+}
+const otherNode = await evaluate({ ...config, depName: 'node', datasource: 'node-version',
   manager: 'github-actions', packageFile: '.github/workflows/unrelated.yml', updateType: 'major' });
 assert.equal(otherNode.allowedVersions, undefined, 'Do not constrain unrelated Node workflows');
 checked('Validator runtime restriction does not affect unrelated Node dependencies');

@@ -32,7 +32,8 @@ collect = load('collect_retention', 'scripts/release/collect-retention-builds.py
 inventory = load('image_protection', 'scripts/utilities/relay-image-protection.py')
 NOW = datetime(2026, 10, 10, tzinfo=timezone.utc)
 REGISTRY = 'ghcr.io/fixture/onion-relay'
-POLICY = {'keep_builds': 2, 'grace_days': 7, 'deployment_review_complete': False,
+POLICY = {'keep_builds': 2, 'grace_days': 7, 'deletion_paused': False, 'max_graphs_per_registry': 5,
+          'deployment_review_complete': False,
           'deployment_reviewed_at': None, 'protected_digests': [], 'protected_image_ids': []}
 
 
@@ -135,6 +136,60 @@ class RebuildTests(unittest.TestCase):
         self.assertEqual(len(report['package_targets']), 12)
         self.assertEqual(len(report['protected']['manifests']), 18)
         self.assertFalse(self.fixture.deletions)
+
+    def test_one_graph_batches_converge_without_touching_other_builds(self):
+        self.policy['max_graphs_per_registry'] = 1
+        for expected in (12, 9, 6, 3):
+            report = self.plan()
+            self.assertEqual(report['eligible_count'], expected)
+            self.assertEqual(report['deferred_count'], expected - 3)
+            self.assertEqual(len(report['batch_roots']), 1)
+            self.assertEqual(len(report['package_targets']), 3)
+            self.assertEqual(report['batch_roots'][0], report['package_targets'][0]['digest'])
+            rebuild.apply_registry(self.fixture, report, self.fixture)
+        self.assertFalse(self.plan()['package_targets'])
+
+    def test_shared_child_of_deferred_parent_stays_pullable(self):
+        self.policy['max_graphs_per_registry'] = 1
+        selected = self.plan()['batch_roots'][0]
+        rows = [row for entry in self.fixture.catalog['publications'][1:3] for row in entry['rows']]
+        source = next(row for row in rows if row['index_digest'] == selected)
+        other = next(row for row in rows if row['variant'] == source['variant'] and row != source)
+        child = source['architectures']['arm64']
+        other['architectures']['arm64'] = child
+        other['image_ids']['arm64'] = source['image_ids']['arm64']
+        for item in self.fixture.manifests[other['index_digest']]['manifests']:
+            if item['platform']['architecture'] == 'arm64':
+                item['digest'] = child
+        plan = self.plan()
+        self.assertNotIn(child, [item['digest'] for item in plan['package_targets']])
+        rebuild.apply_registry(self.fixture, plan, self.fixture)
+        self.assertIn(child, self.fixture.manifests)
+
+    def test_unconfirmed_hub_delete_blocks_next_request(self):
+        fixture = Builds('fixture/onion-relay')
+        plan = rebuild.plan_registry(fixture, 'fixture/onion-relay', fixture.catalog, self.policy, NOW)
+        real = fixture.run
+        def delay(*args):
+            if args[:2] == ('manifest', 'delete'):
+                return ''
+            return real(*args)
+        fixture.run = delay
+        with self.assertRaisesRegex(ValueError, 'not yet confirmed'):
+            rebuild.apply_registry(fixture, plan)
+        self.assertEqual([row['status'] for row in plan['attempts']], ['requested'])
+        self.assertFalse(plan['removed_manifests'])
+        self.assertFalse(plan['applied'])
+
+    def test_wrong_publication_revision_is_rejected(self):
+        self.fixture.catalog['publications'][0]['source'] = '1' * 40
+        with self.assertRaisesRegex(ValueError, 'source revision'):
+            self.plan()
+
+    def test_reject_invalid_batch_limits(self):
+        for limit in (0, True, 6, -1, '1'):
+            with self.assertRaises(ValueError):
+                rebuild.validate_policy({**self.policy, 'max_graphs_per_registry': limit}, NOW)
 
     def test_preview_reads_each_manifest_once_instead_of_probing_then_fetching(self):
         with mock.patch.object(self.fixture, 'manifest', wraps=self.fixture.manifest) as read:
