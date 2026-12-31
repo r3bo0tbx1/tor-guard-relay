@@ -10,7 +10,9 @@ Type=oneshot
 Environment=DOCKER_HOST=unix:///var/run/docker.sock
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=/usr/local/lib/relay-inventory
-ExecStart=/bin/bash -o pipefail -c '/usr/bin/python3 -IB relay-image-protection.py --owner r3bo0tbx1 | /usr/bin/python3 -BEs fleet_reports.py send --key /etc/relay-report/signing --endpoint /etc/relay-report/config.json --token-file /etc/relay-report/github.token'
+LoadCredentialEncrypted=config.json:/etc/relay-report/config.json.cred
+LoadCredentialEncrypted=github.token:/etc/relay-report/github.token.cred
+ExecStart=/bin/bash -o pipefail -c '/usr/bin/python3 -IB relay-image-protection.py --owner r3bo0tbx1 | /usr/bin/python3 -BEs fleet_reports.py send --key /etc/relay-report/signing --endpoint %d/config.json --token-file %d/github.token'
 UMask=0077
 TimeoutStartSec=5min
 Restart=on-failure

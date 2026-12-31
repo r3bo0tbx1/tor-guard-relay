@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 
 HERE = Path(__file__).resolve().parent
 RELEASE = HERE.parent / 'release'
@@ -29,6 +30,29 @@ def atomic(path, data, mode):
         new.replace(path)
 
 
+def encrypt_credential(path, data):
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
+        new = Path(work) / 'encrypted'
+        subprocess.run(['systemd-creds', 'encrypt', '--with-key=host', '--name=' + path.stem,
+                        '-', str(new)], input=data, check=True, capture_output=True, timeout=30)
+        new.chmod(0o600)
+        new.replace(path)
+
+
+def read_enrollment(path):
+    result = subprocess.run(['systemd-creds', 'decrypt', '--name=' + path.stem, str(path), '-'],
+                            check=True, capture_output=True, timeout=30)
+    return json.loads(result.stdout)
+
+
+def hidden_input(message):
+    if not sys.stdin.isatty():
+        raise ValueError('Enroll in an interactive terminal')
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        return getpass.getpass(message)
+
+
 def install(root, slot, report, get_token, rotate=False, *, repository=None):
     if not re.fullmatch(r'(?:0[1-9]|[1-9][0-9])', slot):
         raise ValueError('Choose a two-digit slot from 01 to 99')
@@ -46,15 +70,17 @@ def install(root, slot, report, get_token, rotate=False, *, repository=None):
         if path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022:
             raise ValueError('Unsafe installation directory ownership or permissions')
     conf.chmod(0o700)
-    key, config, token = conf / 'signing', conf / 'config.json', conf / 'github.token'
+    key, config, token = conf / 'signing', conf / 'config.json.cred', conf / 'github.token.cred'
+    if any(p.exists() or p.is_symlink() for p in (conf / 'config.json', conf / 'github.token')):
+        raise ValueError('Legacy plaintext enrollment found. Review the migration in docs/GITHUB-FLEET.md.')
     if any(p.is_symlink() for p in (key, config, token)):
         raise ValueError('Unsafe enrollment files')
-    existing = json.loads(config.read_text()) if config.exists() else None
+    if token.exists() and not config.exists():
+        raise ValueError('Missing enrollment. Review the existing credential before reinstalling.')
+    existing = read_enrollment(config) if config.exists() else None
     if repository is None:
         if existing is None:
-            if not sys.stdin.isatty():
-                raise ValueError('Enroll the inventory repository in an interactive terminal')
-            repository = getpass.getpass('Private inventory repository (owner/name): ').strip().lower()
+            repository = hidden_input('Private inventory repository (owner/name): ').strip().lower()
         else:
             repository = existing['github_repository']
     validate_repository(repository, OWNER)
@@ -76,20 +102,19 @@ def install(root, slot, report, get_token, rotate=False, *, repository=None):
         value = get_token().strip()
         if not re.fullmatch(r'github_pat_[A-Za-z0-9_]+', value):
             raise ValueError('A fine-grained GitHub token is required')
-        atomic(token, (value + '\n').encode(), 0o600)
+        if existing is None:
+            encrypt_credential(config, (json.dumps(row) + '\n').encode())
+        encrypt_credential(token, (value + '\n').encode())
     token.chmod(0o600)
-    atomic(config, (json.dumps(row) + '\n').encode(), 0o600)
+    config.chmod(0o600)
     for source in (HERE / 'relay-image-protection.py', RELEASE / 'fleet_reports.py', RELEASE / 'github_inventory.py'):
         atomic(lib / source.name, source.read_bytes(), 0o644)
     for name in ('relay-inventory.service', 'relay-inventory.timer'):
         atomic(units / name, (HERE / 'systemd' / name).read_bytes(), 0o644)
-    return row
 
 
 def prompt():
-    if not sys.stdin.isatty():
-        raise ValueError('Enter the writer token in an interactive terminal')
-    return getpass.getpass('Fine-grained token for this inventory repository only: ')
+    return hidden_input('Fine-grained token for this inventory repository only: ')
 
 
 def main():
@@ -100,17 +125,22 @@ def main():
     if os.geteuid() != 0 or not Path('/run/systemd/system').is_dir():
         raise SystemExit('Use sudo on the intended Linux systemd Docker host.')
     os.environ['PATH'] = '/usr/local/bin:/usr/bin:/bin'
-    if not all(shutil.which(tool) for tool in ('docker', 'ssh-keygen', 'systemctl', 'bash')):
-        raise SystemExit('Install Docker CLI, OpenSSH client, systemd and Bash first.')
+    os.environ.pop('SYSTEMD_CREDENTIAL_SECRET', None)
+    if not all(shutil.which(tool) for tool in ('docker', 'ssh-keygen', 'systemctl', 'systemd-creds', 'bash')):
+        raise SystemExit('Install Docker CLI, OpenSSH client, systemd 250+ with systemd-creds and Bash first.')
     os.environ.pop('DOCKER_CONTEXT', None)
     os.environ['DOCKER_HOST'] = 'unix:///var/run/docker.sock'
     os.umask(0o077)
     report = json.loads(subprocess.check_output(['/usr/bin/python3', '-IB', str(HERE / 'relay-image-protection.py'),
                                                 '--owner', OWNER], timeout=180))
-    row = install(Path('/'), args.slot, report, prompt, args.rotate_token)
+    try:
+        install(Path('/'), args.slot, report, prompt, args.rotate_token)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    except (getpass.GetPassWarning, subprocess.SubprocessError):
+        raise SystemExit('Enrollment failed. Check the terminal, signing key and systemd credentials.') from None
     subprocess.run(['systemctl', 'daemon-reload'], check=True)
-    print('Private roster entry (copy into RELAY_FLEET_ROSTER):')
-    print(json.dumps(row))
+    print('Enrollment saved. Follow docs/GITHUB-FLEET.md to retrieve the private roster entry.')
     print('First run: sudo systemctl start relay-inventory.service')
     print('After verifying inventory.json: sudo systemctl enable --now relay-inventory.timer')
 

@@ -14,7 +14,7 @@ Create one writer per host and one shared reader using [fine-grained personal ac
 - The reader gets **Contents → Read-only** on all enrolled inventory repositories. Store it only in the relay project's Actions secrets.
 - Keep the required metadata access. Leave every other permission unset. Exclude the public project from all inventory tokens. Record the expiration dates privately and rotate before expiry.
 
-Each host needs systemd, Bash, Python 3.10+, the Docker CLI, OpenSSH with `ssh-keygen -Y` support, a synchronized clock and outbound HTTPS to `api.github.com`. The installer targets the local rootful Docker socket at `/var/run/docker.sock`. It inspects running and stopped containers. Retain separate rollback and dormant deployment pins.
+Each reporting host needs systemd 250+ with [systemd-creds](https://man7.org/linux/man-pages/man1/systemd-creds.1.html), Bash, Python 3.10+, the Docker CLI, OpenSSH with `ssh-keygen -Y` support, a synchronized clock and outbound HTTPS to `api.github.com`. The installer targets the local rootful Docker socket at `/var/run/docker.sock`. It inspects running and stopped containers. Retain separate rollback and dormant deployment pins.
 
 ## 2. 🖥️ Enroll each host once
 
@@ -26,7 +26,13 @@ sudo /usr/bin/python3 -IB scripts/utilities/install-relay-inventory.py --slot 01
 
 At first enrollment, enter the exact private repository in `owner/name` format at the hidden prompt. The installer reuses this binding on upgrades. Enter the matching writer token at the hidden prompt. Keep tokens out of commands, Git and logs. The installer stores a dedicated signing key, writer credential and enrollment under `/etc/relay-report/`. It copies the reporter into `/usr/local/lib/relay-inventory/` and installs the service and timer. It preserves the existing key on upgrades and refuses a changed slot, key or engine identity.
 
-Save the single JSON object printed by each installer for step 3. Recover it locally with `sudo cat /etc/relay-report/config.json` if needed. Never copy `signing` or `github.token`.
+The installer encrypts the writer token and roster entry with the host's systemd key. The service loads them into its runtime credentials directory for each run. Root on the host can still decrypt them. Keep the signing key and host key private.
+
+To retrieve only the roster entry for step 3, run this separately in a private terminal with session recording disabled. Copy the JSON object directly into the private roster. Keep it out of logs, screenshots and public issues.
+
+```bash
+sudo systemd-creds decrypt --name=config.json /etc/relay-report/config.json.cred -
+```
 
 Run the first submission on each host.
 
@@ -53,7 +59,7 @@ In **tor-guard-relay → Settings → Secrets and variables → Actions**, set b
 | Type | Name | Value |
 | --- | --- | --- |
 | Secret | `RELAY_FLEET_READ_TOKEN` | The read-only token for all enrolled inventory repositories |
-| Secret | `RELAY_FLEET_ROSTER` | A single JSON array containing all installer objects, separated by commas |
+| Secret | `RELAY_FLEET_ROSTER` | A single JSON array containing all decrypted roster entries, separated by commas |
 | Variable | `RELAY_FLEET_ENGINE_COUNT` | Independently confirmed number of enrolled engines |
 
 Each roster object contains exactly `slot`, `github_repository`, `engine_id_sha256` and `public_key`. Use the objects obtained directly on the servers. Do not trust keys copied from an uploaded report. Keep the roster secret even though it contains no private keys.
@@ -64,6 +70,7 @@ Missing, invalid, duplicate, future or more-than-seven-day-old evidence stops th
 
 ## 4. 🔧 Maintenance
 
+- If you tested the earlier plaintext installer, stop the timer and service first. Verify the slot, repository and engine against your private roster. Revoke the old writer token and retire only the legacy `/etc/relay-report/config.json` and `/etc/relay-report/github.token` files. Preserve `signing` and `signing.pub`. Repeat step 2 with the same binding and a fresh token. Confirm the roster entry still matches before enabling the timer.
 - To update the reporter, rerun the same installer from a reviewed checkout. To rotate a writer token, append `--rotate-token`. Test the new credential before revoking the old one.
 - For HTTP 401, 403 or 404, check expiry, permissions, owner, repository visibility and the initialized default branch. For a write conflict, inspect the existing report and other writers. Never force an overwrite.
 - If the Docker engine or signing key changes, pause the timer and review the old and new image pins before re-enrollment. A changed key cannot silently replace an existing signed file.

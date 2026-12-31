@@ -1,6 +1,7 @@
 """Rehearse three enrolled hosts with temporary keys, Docker fixtures and no network."""
 import base64
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,8 @@ class Contents:
         return {'content': self.files[repo]}
 
 
-@unittest.skipUnless(os.name == 'posix' and shutil.which('ssh-keygen'), 'Linux and OpenSSH required')
+@unittest.skipUnless(os.name == 'posix' and shutil.which('ssh-keygen') and shutil.which('systemd-creds'),
+                     'Linux, OpenSSH and systemd-creds required')
 class GitHubFleetTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -59,7 +61,8 @@ class GitHubFleetTests(unittest.TestCase):
         requests = mock.patch.object(github, 'request', side_effect=self.contents)
         self.request = requests.start()
         self.addCleanup(requests.stop)
-        credential = mock.patch.dict(os.environ, RELAY_FLEET_READ_TOKEN='reader')
+        credential = mock.patch.dict(os.environ, RELAY_FLEET_READ_TOKEN='reader',
+                                     SYSTEMD_CREDENTIAL_SECRET=str(self.root / 'host.secret'))
         credential.start()
         self.addCleanup(credential.stop)
         self.policy = dict(POLICY, deletion_paused=True, protected_digests=[digest('rollback')])
@@ -82,11 +85,23 @@ class GitHubFleetTests(unittest.TestCase):
         root = self.root / slot
         with mock.patch.object(installer.sys.stdin, 'isatty', return_value=True), \
                 mock.patch.object(installer.getpass, 'getpass', return_value=f'{OWNER}/{EXPECTED[slot]}'):
-            row = installer.install(root, slot, report, lambda: 'github_pat_fixture_' + slot)
+            installer.install(root, slot, report, lambda: 'github_pat_fixture_' + slot)
+        self.assertTrue((self.root / 'host.secret').is_file())
+        conf = root / 'etc/relay-report'
+        row = installer.read_enrollment(conf / 'config.json.cred')
         self.assertEqual(row['slot'], slot)
         self.assertEqual(row['github_repository'], f'{OWNER}/{EXPECTED[slot]}')
-        conf = root / 'etc/relay-report'
-        return report, row, conf / 'signing', conf / 'github.token'
+        runtime = root / 'run/credentials/relay-inventory.service'
+        runtime.mkdir(mode=0o700, parents=True)
+        for name in ('config.json', 'github.token'):
+            self.assertFalse((conf / name).exists())
+            encrypted = conf / (name + '.cred')
+            self.assertEqual(encrypted.stat().st_mode & 0o777, 0o600)
+            subprocess.run(['systemd-creds', 'decrypt', '--name=' + name, str(encrypted),
+                            str(runtime / name)], check=True)
+            (runtime / name).chmod(0o400)
+        self.assertEqual(json.loads((runtime / 'config.json').read_text()), row)
+        return report, row, conf / 'signing', runtime / 'github.token'
 
     def preview(self, roster):
         return fleet.preview(self.policy, roster, 3, OWNER, NOW)
@@ -140,12 +155,17 @@ class GitHubFleetTests(unittest.TestCase):
         self.request.assert_not_called()
 
     def test_installer_preserves_key_and_rejects_engine_changes(self):
-        report, row, key, token = self.enroll('02')
+        report, row, key, _ = self.enroll('02')
         root = self.root / '02'
-        self.assertEqual(installer.install(root, '02', report, lambda: self.fail('token requested')), row)
-        self.assertEqual(installer.install(root, '02', report, lambda: 'github_pat_rotated', True), row)
-        self.assertEqual(token.read_text().strip(), 'github_pat_rotated')
-        for path in (key, token):
+        encrypted = key.parent / 'github.token.cred'
+        before = encrypted.read_bytes()
+        installer.install(root, '02', report, lambda: self.fail('token requested'))
+        self.assertEqual(encrypted.read_bytes(), before)
+        installer.install(root, '02', report, lambda: 'github_pat_rotated', True)
+        self.assertNotEqual(encrypted.read_bytes(), before)
+        rotated = subprocess.check_output(['systemd-creds', 'decrypt', '--name=github.token', str(encrypted), '-'])
+        self.assertEqual(rotated.strip(), b'github_pat_rotated')
+        for path in (key, encrypted):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(ValueError):
             installer.install(root, '02', dict(report, engine_id_sha256='0' * 64), lambda: '')
@@ -154,15 +174,48 @@ class GitHubFleetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Enrollment changed'):
             installer.install(root, '02', report, lambda: self.fail('unexpected token prompt'),
                               repository=OWNER + '/another-repository')
-        self.assertEqual(json.loads((key.parent / 'config.json').read_text()), row)
+        self.assertEqual(installer.read_enrollment(key.parent / 'config.json.cred'), row)
         units = root / 'etc/systemd/system'
+        service = (units / 'relay-inventory.service').read_text()
+        for name in ('config.json', 'github.token'):
+            self.assertIn(f'LoadCredentialEncrypted={name}:/etc/relay-report/{name}.cred', service)
+            self.assertIn('%d/' + name, service)
         if shutil.which('systemd-analyze'):
             subprocess.run(['systemd-analyze', 'verify', *map(str, units.glob('relay-inventory.*'))], check=True)
         subprocess.run(['/usr/bin/python3', '-BEs', 'fleet_reports.py', 'send', '--help'],
                        cwd=root / 'usr/local/lib/relay-inventory', stdout=subprocess.DEVNULL, check=True)
 
 
+    def test_bad_credentials_and_plaintext_enrollment_fail_closed(self):
+        report, _, key, _ = self.enroll('01')
+        root, conf = self.root / '01', key.parent
+        encrypted = conf / 'github.token.cred'
+        original = encrypted.read_bytes()
+        with mock.patch.dict(os.environ, SYSTEMD_CREDENTIAL_SECRET=str(self.root / 'other.secret')):
+            with self.assertRaises(subprocess.CalledProcessError):
+                installer.install(root, '01', report, lambda: self.fail('token requested'), True)
+        with mock.patch.dict(os.environ, SYSTEMD_CREDENTIAL_SECRET=str(self.root)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                installer.encrypt_credential(encrypted, b'fixture')
+        (conf / 'github.token').touch()
+        with self.assertRaisesRegex(ValueError, 'Legacy plaintext'):
+            installer.install(root, '01', report, lambda: self.fail('token requested'))
+        self.assertEqual(encrypted.read_bytes(), original)
+
+
 class GitHubTransportTests(unittest.TestCase):
+    def test_installer_does_not_print_enrollment(self):
+        with mock.patch.dict(os.environ), mock.patch.object(installer.sys, 'argv', ['install', '--slot', '01']), \
+                mock.patch.object(installer.os, 'geteuid', return_value=0, create=True), \
+                mock.patch.object(installer.os, 'umask'), mock.patch.object(installer, 'Path'), \
+                mock.patch.object(installer.shutil, 'which'), mock.patch.object(installer, 'subprocess') as commands, \
+                mock.patch.object(installer, 'install', return_value={'github_repository': 'fixture/private'}), \
+                mock.patch.object(installer.sys, 'stdout', new_callable=io.StringIO) as output:
+            commands.check_output.return_value = b'{}'
+            installer.main()
+        self.assertIn('GITHUB-FLEET.md', output.getvalue())
+        self.assertNotIn('fixture/private', output.getvalue())
+
     def test_repository_path_is_scoped_to_the_project_owner(self):
         github.validate_repository('fixture/private_01.example', 'fixture')
         for repo in ('other/repo', 'fixture/tor-guard-relay', 'fixture/../repo', 'fixture/repo.git',
