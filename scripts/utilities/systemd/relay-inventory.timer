@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh signed Tor relay inventory every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+Unit=relay-inventory.service
+
+[Install]
+WantedBy=timers.target

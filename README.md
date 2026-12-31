@@ -35,6 +35,7 @@ Current source version: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->.
 | ⚙️ Validated atomic config changes | Mounted torrc remains authoritative; generated config follows ENV | [Deployment](docs/DEPLOYMENT.md) |
 | 🔐 Encrypted complete recovery | Authenticate config/includes, keys and state before staged restore | [Backup](docs/BACKUP.md) |
 | 📊 Host inventory and metrics | Observe a fleet without exposing a metrics listener | [Monitoring](docs/MONITORING.md) |
+| 🔏 Signed fleet reports | Protect deployed images in registry previews using private GitHub storage | [Fleet setup](docs/GITHUB-FLEET.md) |
 | 🏗️ Build-once release gates | Validate all four candidates before promoting their exact images | [Release process](scripts/release/README.md) |
 | 🛡️ Independent security updates | Reviewed Lyrebird pins, direct/indirect Go fixes and six-hour read-only scans | [Security policy](SECURITY.md) |
 

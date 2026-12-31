@@ -90,7 +90,15 @@ Merge the resulting `protected_image_ids` and `protected_digests` into `build/re
 
 ### 🔏 Optional signed fleet reports
 
-The weekly preview and manual `rebuild-plan` can combine fresh reports from enrolled engines. This feature requires a private HTTPS object store with bearer-authenticated PUT and GET on a separate path for each engine. Keep it disabled until storage and the complete roster are available. Each host needs outbound access only. Never expose the Docker socket.
+The weekly preview and manual `rebuild-plan` can combine fresh reports from enrolled engines. Choose either [private GitHub repositories](GITHUB-FLEET.md) or the HTTPS object store below for the entire roster. Each host needs outbound access only. Never expose the Docker socket.
+
+#### 🐙 GitHub storage
+
+Follow the [private fleet setup guide](GITHUB-FLEET.md) to enroll each engine with its own private repository, writer credential and six-hour timer. Repository names belong only in local enrollment files and the Actions roster secret. Keep the migration pause and explicit rollback pins in place.
+
+#### 🌐 Generic HTTPS storage
+
+Use a private object store with bearer-authenticated PUT and GET on a separate path for each engine. Keep it disabled until storage and the complete roster are available.
 
 1. On each host, create a dedicated Ed25519 signing key with `ssh-keygen -t ed25519 -f /etc/relay-report/signing`. Use a private directory, restrict access to the collector and arrange noninteractive signing for the timer. Keep the private key on that host.
 2. Store a write-only credential for that host's object in a mode-0600 `/etc/relay-report/upload.json`. Use the shape `{"url":"https://storage.example.invalid/reports/one","token":"WRITE_ONLY_PLACEHOLDER"}`. Redirects and query strings are rejected.

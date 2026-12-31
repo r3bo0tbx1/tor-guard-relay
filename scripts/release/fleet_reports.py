@@ -12,9 +12,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-SPEC = importlib.util.spec_from_file_location('review', Path(__file__).with_name('review-fleet-protection.py'))
-review = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(review)
+import github_inventory as github
 NAMESPACE = 'tor-guard-relay-fleet-v1'
 LIMIT = 65536
 
@@ -73,15 +71,56 @@ def transfer(endpoint, data=None):
         conn.close()
 
 
+def send_github(report, endpoint, key, token_path):
+    github.validate_enrollment(endpoint, report['owner'])
+    if any(path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 for path in (key, token_path)):
+        raise ValueError('Private files must be owner-only')
+    if (report['schema'] != 1 or report['relay_containers'] < 1 or not report['protected_image_ids']
+            or report['deployment_review_complete'] is not False):
+        raise ValueError('Refusing to replace a report with an empty or invalid inventory')
+    fields = {'schema', 'owner', 'observed_at', 'engine_id_sha256', 'relay_containers',
+              'protected_digests', 'protected_image_ids', 'deployment_review_complete'}
+    if set(report) - {'scope'} != fields:
+        raise ValueError('Unexpected fields in Docker inventory')
+    report = {name: report[name] for name in fields}
+    engine, public = endpoint['engine_id_sha256'], endpoint['public_key']
+    envelope = sign(report, key)
+    verify(envelope, engine, public)
+
+    def check_previous(previous):
+        old = verify(previous, engine, public)
+        if previous != envelope and old['observed_at'] >= report['observed_at']:
+            raise ValueError('Refusing to replace a newer report')
+
+    github.write(endpoint['github_repository'], report['owner'], token_path.read_text().strip(),
+                 envelope, check_previous)
+
+
 def preview(policy, roster, expected, owner, now):
     if policy.get('deletion_paused') is not True:
         raise ValueError('Fleet preview requires the migration pause')
     if not isinstance(roster, list) or expected < 1 or len(roster) != expected:
         raise ValueError('Incomplete engine roster')
-    for field in ('engine_id_sha256', 'public_key', 'url'):
+    use_github = any('github_repository' in row for row in roster)
+    if use_github:
+        for row in roster:
+            github.validate_enrollment(row, owner)
+        if {row['slot'] for row in roster} != {f'{n:02d}' for n in range(1, expected + 1)}:
+            raise ValueError('Incomplete GitHub slot coverage')
+    location = 'github_repository' if use_github else 'url'
+    for field in ('engine_id_sha256', 'public_key', location):
         if len({row[field] for row in roster}) != expected:
             raise ValueError('Duplicate enrollment')
-    reports = [verify(transfer(row), row['engine_id_sha256'], row['public_key']) for row in roster]
+    reports = []
+    for row in roster:
+        if use_github:
+            envelope, _ = github.read(row[location], owner, os.environ['RELAY_FLEET_READ_TOKEN'])
+        else:
+            envelope = transfer(row)
+        reports.append(verify(envelope, row['engine_id_sha256'], row['public_key']))
+    spec = importlib.util.spec_from_file_location('review', Path(__file__).with_name('review-fleet-protection.py'))
+    review = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(review)
     return review.prepare(policy, reports, expected, False, owner, now, preview_only=True)
 
 
@@ -91,6 +130,7 @@ def main():
     send = commands.add_parser('send')
     send.add_argument('--key', type=Path, required=True)
     send.add_argument('--endpoint', type=Path, required=True)
+    send.add_argument('--token-file', type=Path, help='Owner-only GitHub inventory writer credential')
     plan = commands.add_parser('preview')
     plan.add_argument('--expected', type=int, required=True)
     plan.add_argument('--owner', required=True)
@@ -99,14 +139,18 @@ def main():
     args = parser.parse_args()
     if args.action == 'send':
         report = json.load(sys.stdin)
-        transfer(json.loads(args.endpoint.read_text()), canonical(sign(report, args.key)))
+        endpoint = json.loads(args.endpoint.read_text())
+        if args.token_file:
+            send_github(report, endpoint, args.key, args.token_file)
+        else:
+            transfer(endpoint, canonical(sign(report, args.key)))
         print('Signed engine inventory submitted.')
         return
     result = preview(json.loads(args.policy.read_text()), json.loads(os.environ['RELAY_FLEET_ROSTER']),
                      args.expected, args.owner.lower(), datetime.now(timezone.utc))
     with args.output.open('x', encoding='utf-8') as stream:
         json.dump(result, stream)
-    message = f"Verified {args.expected} signed engine reports. Preview only. Deletion remains paused."
+    message = "Verified all enrolled engine reports. Preview only. Deletion remains paused."
     print(message)
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
@@ -116,5 +160,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except github.InventoryError as error:
+        raise SystemExit(str(error)) from None
     except Exception:
         raise SystemExit('Fleet evidence unavailable or invalid. Check enrollment, signatures and freshness.') from None

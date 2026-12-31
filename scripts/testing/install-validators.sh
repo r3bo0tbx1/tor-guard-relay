@@ -2,7 +2,7 @@
 set -eu
 
 case "$1" in
-    source) set -- age shellcheck python3-yaml ;;
+    source) set -- age fakeroot shellcheck python3-yaml ;;
     recovery) set -- age ;;
     *) echo 'Expected source or recovery' >&2; exit 2 ;;
 esac

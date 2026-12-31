@@ -85,6 +85,8 @@ Retain the full upstream test output. A successful kernel preflight alone is ins
 
 ## 🔎 Source checks
 
+Run the tests as a regular user. The GitHub inventory tests use OpenSSH, `systemd-creds` and a temporary host key. On systemd 256 or newer, install `fakeroot` for these tests (`sudo apt install fakeroot` on Ubuntu). Only the test credential commands use it. Relay hosts do not need `fakeroot`.
+
 ```sh
 python3 scripts/release/check-versions.py
 python3 scripts/testing/check-templates.py
