@@ -98,7 +98,7 @@ Archive tests require age on PATH. A skipped archive test is not a recovery pass
 
 ### 🧩 Renovate behavior checks
 
-From the repository root, use the latest Node 24 patch and npm 11 to run the same validator as PR and main builds.
+From the repository root, use Node 26.13.1 or a later Node 26 patch and npm 11 to run the validator shared by PRs, main and the security watch.
 
 ```sh
 sh scripts/testing/validate-renovate.sh

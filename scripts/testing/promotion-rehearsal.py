@@ -166,27 +166,28 @@ def main():
                 for row in historical:
                     client.run('image', 'copy', row['registry'] + '@' + row['index_digest'], registry + '@' + row['index_digest'])
                     row['registry'] = registry
-                history.append({'run_id': days, 'published_at': (now - timedelta(days=days)).isoformat(), 'rows': historical})
-            history.append({'run_id': 1, 'published_at': now.isoformat(), 'rows': rows})
+                history.append({'run_id': days, 'source': SOURCE, 'published_at': (now - timedelta(days=days)).isoformat(), 'rows': historical})
+            history.append({'run_id': 1, 'source': SOURCE, 'published_at': now.isoformat(), 'rows': rows})
             catalog = {'current': rows, 'publications': history, 'publication_run': 1,
                        'original_image_ids': [identity for row in rows for identity in row['image_ids'].values()]}
             policy = {'keep_builds': 2, 'grace_days': 7, 'deployment_review_complete': False,
                       'deployment_reviewed_at': None, 'protected_digests': [], 'protected_image_ids': []}
             client = rebuild.RetentionClient(work, f'reg={host},tls=disabled')
-            plan = rebuild.plan_registry(client, registry, catalog, policy, now)
-            assert len(plan['manifest_targets']) == 6
-            rebuild.apply_registry(client, plan)
-            assert plan['applied'] and len(plan['removed_manifests']) == 6
-            for row in rows + history[1]['rows']:
-                assert client.manifest(registry + '@' + row['index_digest'])
-                for value in row['architectures'].values():
-                    assert client.manifest(registry + '@' + value)
+            for deferred in (3, 0):
+                plan = rebuild.plan_registry(client, registry, catalog, policy, now)
+                assert len(plan['manifest_targets']) == 3 and plan['deferred_count'] == deferred
+                rebuild.apply_registry(client, plan)
+                assert plan['applied'] and len(plan['removed_manifests']) == 3
+                for row in rows + history[1]['rows']:
+                    assert client.manifest(registry + '@' + row['index_digest'])
+                    for value in row['architectures'].values():
+                        assert client.manifest(registry + '@' + value)
             repeated = rebuild.plan_registry(client, registry, catalog, policy, now)
             assert not repeated['manifest_targets']
             print('PASS: four exact archive identities; digest-only publication; three public tags;')
             print('      five tag-only removals; retained architecture/rollback manifests; idempotent cleanup.')
             print('      retired six older manifests; shared/current images preserved; repeated retirement is empty.')
-            print('      retired six superseded same-version manifests; current/previous graphs preserved.')
+            print('      retired six superseded manifests in two batches; current/previous graphs preserved.')
     finally:
         if not args.registry:
             sp.run(['docker', 'rm', '--force', '--volumes', name], check=False, stdout=sp.DEVNULL)

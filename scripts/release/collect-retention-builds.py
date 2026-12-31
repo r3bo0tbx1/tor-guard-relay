@@ -10,6 +10,8 @@ import subprocess as sp
 import tarfile
 import tempfile
 
+import retention_archive as archive
+
 spec = importlib.util.spec_from_file_location('readiness', Path(__file__).with_name('check-retention-ready.py'))
 ready = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ready)
@@ -68,6 +70,16 @@ def original_ids(archive, version, source):
     return sorted(found.values())
 
 
+def archived_audit(entry, run, audits):
+    audit = audits.get(entry['audit_run'])
+    if (not audit or entry['run_id'] != run['id'] or entry['source'] != run['head_sha']
+            or entry['published_at'] != run['updated_at'] or run['path'] != '.github/workflows/release.yml'
+            or audit['path'] != '.github/workflows/security.yml'):
+        raise ValueError('Archived publication no longer matches its source or audit')
+    ready.choose([run], [audit])
+    return audit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repository', required=True)
@@ -85,25 +97,43 @@ def main():
     publications, skipped = [], []
     cutoff = datetime.now(timezone.utc) - timedelta(days=90)
     releases, audits = evidence_runs(args.repository, latest)
+    archived = archive.records(args.repository)
+    archived_audits = {run['id']: run for run in audits}
+    skipped.extend(sorted(archived.keys() - {run['id'] for run in releases}))
     with tempfile.TemporaryDirectory(prefix='relay-retention-evidence-') as work:
         work = Path(work)
         for run in releases:
-            if (run['status'] != 'completed' or run['conclusion'] != 'success'
+            entry = archived.get(run['id'])
+            if entry:
+                if entry['audit_run'] not in archived_audits:
+                    skipped.append(run['id'])
+                    continue
+                audit = archived_audit(entry, run, archived_audits)
+                sp.run(['git', 'merge-base', '--is-ancestor', entry['source'], 'origin/main'], check=True)
+                if datetime.fromisoformat(entry['published_at'].replace('Z', '+00:00')) < cutoff:
+                    publications.append(entry)
+                    continue
+            elif (run['status'] != 'completed' or run['conclusion'] != 'success'
                     or datetime.fromisoformat(run['updated_at'].replace('Z', '+00:00')) < cutoff):
                 continue
-            try:
-                ready.choose([run], audits)
-            except ValueError:
-                skipped.append(run['id'])
-                continue
+            else:
+                try:
+                    _, audit = ready.choose([run], audits)
+                except ValueError:
+                    skipped.append(run['id'])
+                    continue
             artifacts = [item for page in api(f'repos/{args.repository}/actions/runs/{run["id"]}/artifacts?per_page=100')
                          for item in page['artifacts'] if item['name'] == 'published-manifests' and not item['expired']]
             if not artifacts:
-                skipped.append(run['id'])
+                if entry:
+                    publications.append(entry)
+                else:
+                    skipped.append(run['id'])
                 continue
             if len(artifacts) != 1:
                 raise ValueError('Ambiguous publication evidence')
-            sp.run(['git', 'merge-base', '--is-ancestor', run['head_sha'], 'origin/main'], check=True)
+            if not entry:
+                sp.run(['git', 'merge-base', '--is-ancestor', run['head_sha'], 'origin/main'], check=True)
             dest = work / str(run['id'])
             sp.run(['gh', 'run', 'download', str(run['id']), '--repo', args.repository,
                     '--name', 'published-manifests', '--dir', str(dest)], check=True)
@@ -112,10 +142,15 @@ def main():
                 # Older pipelines uploaded text summaries, not a deletion contract.
                 skipped.append(run['id'])
                 continue
-            publications.append({'run_id': run['id'], 'published_at': run['updated_at'],
-                                 'rows': json.loads(evidence.read_text(encoding='utf-8'))})
+            fresh = archive.publication(args.repository, run, audit, json.loads(evidence.read_text(encoding='utf-8')))
+            if entry and fresh != entry:
+                raise ValueError('Current artifact conflicts with archived publication evidence')
+            publications.append(fresh)
         if latest['publication_run'] not in {item['run_id'] for item in publications}:
             raise ValueError('Current publication evidence was not collected')
+        latest_rows = next(item['rows'] for item in publications if item['run_id'] == latest['publication_run'])
+        if latest_rows != [{k: v for k, v in row.items() if k != 'inspected_image_ids'} for row in current]:
+            raise ValueError('Current publication differs from the independently downloaded manifest')
         release = work / 'original'
         release.mkdir()
         sp.run(['gh', 'release', 'download', 'v' + version, '--repo', args.repository,

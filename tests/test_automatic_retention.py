@@ -72,9 +72,27 @@ class AutomaticClockTests(unittest.TestCase):
     def evaluate(self, now=NOW, url=URL, run=100):
         return auto.evaluate(REPOSITORY, self.policy, LEGACY, url, now, run, self.api)
 
-    def test_no_notice_is_a_successful_wait_without_mutation_or_history_calls(self):
+    def test_no_notice_blocks_without_mutation_or_history_calls(self):
         self.assertFalse(self.evaluate(url='')['due'])
         self.assertFalse(self.api.calls)
+
+    def test_migration_pause_is_independent_of_the_notice_clock(self):
+        self.assertEqual(self.evaluate()['state'], 'ready')
+        self.policy['deletion_paused'] = True
+        paused = self.evaluate()
+        self.assertFalse(paused['due'])
+        self.assertEqual(paused['state'], 'paused')
+        self.assertEqual(paused['contract_sha256'], auto.rebuild.hash_json(auto.contract(self.policy, LEGACY)))
+        del self.policy['deletion_paused']
+        self.assertFalse(self.evaluate()['due'])
+        self.api.record(1, state='in_progress')
+        self.assertEqual(self.evaluate()['state'], 'interrupted')
+
+    def test_waiting_and_blocked_are_distinct(self):
+        self.assertEqual(self.evaluate(NOW - timedelta(seconds=1))['state'], 'waiting')
+        self.policy['deployment_reviewed_at'] = (NOW - timedelta(days=8)).isoformat()
+        self.assertEqual(self.evaluate()['state'], 'blocked')
+        self.assertFalse(rebuild.deployment_protection(self.policy, NOW)['ready'])
 
     def test_exact_fourteen_days_and_one_second_before(self):
         self.assertFalse(self.evaluate(NOW - timedelta(seconds=1))['due'])
@@ -325,6 +343,35 @@ class AutomaticApplyTests(unittest.TestCase):
         self.assertEqual(result['cleanup_deployment_id'], 99)
         self.assertEqual(len(self.hub.deletions), 12)
         self.assertEqual(len(self.ghcr.deletions), 12)
+        self.assertEqual(automatic.checkpoint.call_count, 48)
+
+    def test_pause_blocks_manual_and_automatic_apply_even_with_valid_review(self):
+        path = self.directory / 'policy.json'
+        settings = json.loads(path.read_text())
+        settings['deletion_paused'] = True
+        path.write_text(json.dumps(settings))
+        args, automatic = self.prepare()
+        for invocation in (args, [arg for arg in args if arg != '--automatic']):
+            with self.assertRaisesRegex(ValueError, 'paused'):
+                self.invoke(invocation, automatic)
+        automatic.start.assert_not_called()
+        self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_notice_change_during_planning_stops_before_intent(self):
+        args, automatic = self.prepare()
+        automatic.evaluate.side_effect = [automatic.evaluate.return_value, {'due': False, 'reason': 'Notice edited'}]
+        with self.assertRaisesRegex(ValueError, 'Notice edited'):
+            self.invoke(args, automatic)
+        automatic.start.assert_not_called()
+        self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_no_registry_request_after_failed_durable_checkpoint(self):
+        args, automatic = self.prepare()
+        automatic.checkpoint.side_effect = RuntimeError('Journal unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'Journal unavailable'):
+            self.invoke(args, automatic)
+        self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+        automatic.finish.assert_called_once_with(REPOSITORY, 99, 'failure')
 
     def test_empty_plan_does_not_create_cleanup_history(self):
         policy_path = self.directory / 'policy.json'

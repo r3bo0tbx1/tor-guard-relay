@@ -97,13 +97,25 @@ def history(repository, current_run, acknowledged, fetch=api):
 
 
 def evaluate(repository, policy, legacy, url, now, current_run=0, fetch=api):
+    result = eligibility(repository, policy, legacy, url, now, current_run, fetch)
+    if result['reason'].startswith('Reconcile interrupted'):
+        state = 'interrupted'
+    elif policy.get('deletion_paused') is not False:
+        state = 'paused'
+        result['due'] = False
+        result['reason'] = 'Registry deletion paused for migration. ' + result['reason']
+    elif result['due']:
+        state = 'ready'
+    elif result['reason'].startswith('Waiting for'):
+        state = 'waiting'
+    else:
+        state = 'blocked'
+    return {**result, 'state': state}
+
+
+def eligibility(repository, policy, legacy, url, now, current_run=0, fetch=api):
     validate_settings(policy)
-    protection = {'reviewed_at': policy.get('deployment_reviewed_at'), 'ready': True,
-                  'reason': 'Complete deployment protection was reviewed within seven days'}
-    try:
-        rebuild.validate_policy(policy, now, apply=True)
-    except ValueError as error:
-        protection.update(ready=False, reason=str(error))
+    protection = rebuild.deployment_protection(policy, now)
     if not policy['automatic']['enabled']:
         return {'due': False, 'reason': 'Automatic retention is disabled', 'deployment_protection': protection}
     result = check_notice(repository, url, policy, legacy, now, fetch)
@@ -154,6 +166,14 @@ def finish(repository, identity, state):
         'description': 'Registry retention ' + state})
 
 
+def checkpoint(repository, identity, registry, attempt):
+    target = str(attempt['package_id'] or attempt['digest'])
+    post(f'repos/{repository}/deployments/{identity}/statuses', {
+        'state': 'in_progress', 'auto_inactive': False,
+        'log_url': f'https://github.com/{repository}/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+        'description': f"{attempt['status']} {registry}@{target}"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repository', required=True)
@@ -191,13 +211,20 @@ def main():
     result = evaluate(args.repository, policy, legacy, os.environ.get('REGISTRY_RETIREMENT_NOTICE_URL', ''),
                       datetime.now(timezone.utc), int(os.environ.get('GITHUB_RUN_ID', '0')))
     args.output.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8', newline='\n')
-    print(result['reason'])
+    state = result['state']
+    print(f"Retention {state}: {result['reason']}")
+    if state in ('blocked', 'interrupted', 'paused'):
+        print('::warning title=Registry retention ' + state + '::' + result['reason'])
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
             stream.write('due=' + str(result['due']).lower() + '\n')
+            stream.write('state=' + state + '\n')
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-            stream.write('## 🧹 Automatic retirement gate\n\n' + result['reason'] + '\n\n')
+            stream.write('## 🧹 Registry retention · ' + state.upper() + '\n\n' + result['reason'] + '\n\n')
+            if not result['due']:
+                stream.write('**No deletion authorized.** See [the retention guide](https://github.com/'
+                             + args.repository + '/blob/main/docs/REGISTRY-RETENTION.md).\n\n')
             if result.get('not_before'):
                 stream.write('Notice deadline (UTC): `' + result['not_before'] + '`\n')
             protection = result['deployment_protection']

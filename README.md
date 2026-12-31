@@ -359,7 +359,7 @@ docker exec tor-relay health | jq .
 - ✅ **Weekly security rebuilds** via GitHub Actions
 - ✅ **Docker Compose templates** for single/multi-relay
 - ✅ **Cosmos Cloud support** with one-click deploy
-- ✅ **Registry Maintenance:** [Evidence-backed retention](docs/REGISTRY-RETENTION.md) preserves current, original-release, rollback and deployed images; automatic cleanup waits 14 days after the published notice and runs at most every 14 days with fresh protection
+- 🛡️ **Registry Maintenance:** [Weekly retention previews](docs/REGISTRY-RETENTION.md) protect current, original-release, rollback and deployed images. Manual and automatic deletion are paused during migration.
 
 ### Developer Experience
 - ✅ Comprehensive documentation (8 guides)
