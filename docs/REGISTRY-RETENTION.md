@@ -88,6 +88,26 @@ Docker image IDs can represent a config digest or a manifest/index digest, depen
 
 Merge the resulting `protected_image_ids` and `protected_digests` into `build/registry-retention.json`. Only after every deployment host, dormant deployment and planned rollback is accounted for should the maintainer set `deployment_review_complete` to `true` and `deployment_reviewed_at` to the review's UTC timestamp. A local engine with zero relays cannot certify a remote fleet. External users' digest pins are not discoverable from the registry; publish the retention policy before retiring builds they may use.
 
+### 🔏 Optional signed fleet reports
+
+The weekly preview and manual `rebuild-plan` can combine fresh reports from enrolled engines. This feature requires a private HTTPS object store with bearer-authenticated PUT and GET on a separate path for each engine. Keep it disabled until storage and the complete roster are available. Each host needs outbound access only. Never expose the Docker socket.
+
+1. On each host, create a dedicated Ed25519 signing key with `ssh-keygen -t ed25519 -f /etc/relay-report/signing`. Use a private directory, restrict access to the collector and arrange noninteractive signing for the timer. Keep the private key on that host.
+2. Store a write-only credential for that host's object in a mode-0600 `/etc/relay-report/upload.json`. Use the shape `{"url":"https://storage.example.invalid/reports/one","token":"WRITE_ONLY_PLACEHOLDER"}`. Redirects and query strings are rejected.
+3. From a trusted checkout, run the following on a daily timer. Register the engine hash from the collector output independently, along with the first two fields of the public key. Include stopped containers and keep additional rollback digests pinned in the policy.
+
+```bash
+set -eo pipefail
+python3 scripts/utilities/relay-image-protection.py |
+  python3 scripts/release/fleet_reports.py send \
+    --key /etc/relay-report/signing --endpoint /etc/relay-report/upload.json
+```
+
+4. In Actions secrets set `RELAY_FLEET_ROSTER` to a JSON array with one object per engine. Each object needs `engine_id_sha256`, `public_key` (without comment), `url` and a separate read-only `token`. Then set Actions variable `RELAY_FLEET_ENGINE_COUNT` to the independently confirmed number of engines.
+5. Run `rebuild-plan`. Missing, duplicate, future, expired or invalid reports stop the preview. The runner combines verified identities with existing protection in a temporary policy. Raw reports and credentials stay out of the uploaded artifacts. Preview artifacts still contain protected image digests.
+
+With the count unset, previews use the tracked policy. Signed reports never certify dormant deployments, renew the tracked review date or authorize deletion. With the count set, both workflow apply paths stay blocked even if someone changes the pause.
+
 ### 📋 Prepare a fleet-review proposal
 
 The local helper validates one report per distinct engine and only adds protection. For a three-engine fleet, after accounting for dormant deployments and required rollback identities:
@@ -127,6 +147,19 @@ A complete deployment review covers the maintainer's known fleet; it cannot disc
 5. Inspect the saved removal evidence and verify retained image pulls from both registries. Retired digests become unavailable to pull; running containers alone do not prove a future pull will work.
 
 GitHub release notes, source tags and uploaded assets are preserved. They are not backups of container layer data.
+
+### 📦 Rehearse recovery before any retirement
+
+Use the downloaded `rebuild-retention.json` from a paused preview and the project's verified `regctl`. Choose a new directory on independent storage outside the checkout. The first command reads exact batch roots from both registries and copies their full OCI graphs. The second works from that storage alone and can be repeated on a disconnected machine.
+
+```bash
+python3 scripts/release/registry_recovery.py --preview rebuild-retention.json \
+  --directory /mnt/relay-backups/batch-001
+python3 scripts/release/registry_recovery.py --preview rebuild-retention.json \
+  --directory /mnt/relay-backups/batch-001 --offline
+```
+
+Keep the reviewed plan with the archive. Compare its plan hash and restored roots with the receipt. An empty list means no batch was backed up. Each rehearsal copies into fresh temporary OCI layouts and checks digests and sizes down to the layers. No command pushes images or activates a relay. A successful local rehearsal does not authorize cleanup.
 
 ## 📦 What this does and does not reclaim
 

@@ -53,10 +53,11 @@ jobs:
           retention-days: 90
       - name: 🚦 Report blocked or interrupted retirement
         if: >-
+          (vars.RELAY_FLEET_ENGINE_COUNT != '' && steps.gate.outputs.due == 'true') ||
           steps.gate.outputs.state == 'interrupted' || steps.gate.outputs.state == 'blocked' ||
           (github.event_name == 'workflow_dispatch' && steps.gate.outputs.due != 'true')
         run: |
-          echo "::error::No registry deletions authorized. Check the retention gate summary."
+          echo "::error::No registry deletions authorized. Check the gate summary. Signed fleet reports support previews only."
           exit 1
   automatic-apply:
     name: 🧹 Automatic retirement after the notice window
@@ -237,19 +238,35 @@ jobs:
           python3 scripts/release/collect-retention-builds.py --repository "$REPOSITORY" \
             --readiness retention-readiness.json --current retention-publication/published-manifests.json \
             --output retention-builds.json
+      - name: 🛡️ Verify signed fleet reports for the paused preview
+        if: inputs.operation != 'rebuild-apply' && vars.RELAY_FLEET_ENGINE_COUNT != ''
+        env:
+          RELAY_FLEET_ROSTER: ${{ secrets.RELAY_FLEET_ROSTER }}
+          EXPECTED: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          umask 077
+          python3 scripts/release/fleet_reports.py preview --owner "$OWNER" --expected "$EXPECTED" \
+            --policy build/registry-retention.json --output "$RUNNER_TEMP/fleet-preview.json"
       - name: 🧹 Preview rebuild retention or apply an unchanged reviewed plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           OPERATION: ${{ inputs.operation }}
+          FLEET_COUNT: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
           PLAN_SHA256: ${{ inputs.plan_sha256 }}
           REGISTRY_RETIREMENT_NOTICE_URL: ${{ vars.REGISTRY_RETIREMENT_NOTICE_URL }}
         run: |
           set -euo pipefail
           args=()
-          if [ "$OPERATION" = rebuild-apply ]; then args+=(--apply --confirm-plan "$PLAN_SHA256"); fi
+          policy=build/registry-retention.json
+          if [ "$OPERATION" = rebuild-apply ]; then
+            args+=(--apply --confirm-plan "$PLAN_SHA256")
+          elif [ -n "$FLEET_COUNT" ]; then
+            policy="$RUNNER_TEMP/fleet-preview.json"
+          fi
           python3 scripts/release/prune-rebuilds.py --owner "$OWNER" --catalog retention-builds.json \
-            --policy build/registry-retention.json --legacy build/retired-image-builds.json --output rebuild-retention.json "${args[@]}"
+            --policy "$policy" --legacy build/retired-image-builds.json --output rebuild-retention.json "${args[@]}"
       - name: 📎 Retain protection, preview and deletion evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2

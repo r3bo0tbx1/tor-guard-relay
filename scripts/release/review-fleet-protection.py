@@ -14,10 +14,10 @@ rebuild = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rebuild)
 
 
-def prepare(policy, reports, expected_engines, complete, owner, now):
+def prepare(policy, reports, expected_engines, complete, owner, now, *, preview_only=False):
     """No network, Docker commands or writes; never replace evidence with today's date."""
     rebuild.validate_policy(policy, now)
-    if not complete:
+    if not complete and not preview_only:
         raise ValueError('Confirm coverage of the complete fleet, dormant deployments and required rollbacks')
     if type(expected_engines) is not int or expected_engines < 1 or len(reports) != expected_engines:
         raise ValueError('One report is required for every expected Docker engine')
@@ -51,10 +51,12 @@ def prepare(policy, reports, expected_engines, complete, owner, now):
     proposal = copy.deepcopy(policy)
     proposal['protected_image_ids'] = sorted(set(policy['protected_image_ids']) | image_ids)
     proposal['protected_digests'] = sorted(set(policy['protected_digests']) | digests)
-    proposal['deployment_review_complete'] = True
+    proposal['deployment_review_complete'] = not preview_only
+    if preview_only:
+        proposal['deletion_paused'] = True
     # The oldest observation determines expiry. Reprocessing cannot renew it.
     proposal['deployment_reviewed_at'] = min(observed).strftime('%Y-%m-%dT%H:%M:%SZ')
-    rebuild.validate_policy(proposal, now, apply=True)
+    rebuild.validate_policy(proposal, now, apply=not preview_only)
     return proposal
 
 
