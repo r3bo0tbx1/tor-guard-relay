@@ -1,0 +1,22 @@
+[Unit]
+Description=Submit signed Tor relay Docker image inventory
+Wants=network-online.target
+After=network-online.target docker.service
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/usr/local/lib/relay-inventory
+ExecStart=/bin/bash -o pipefail -c '/usr/bin/python3 -IB relay-image-protection.py --owner r3bo0tbx1 | /usr/bin/python3 -BEs fleet_reports.py send --key /etc/relay-report/signing --endpoint /etc/relay-report/config.json --token-file /etc/relay-report/github.token'
+UMask=0077
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

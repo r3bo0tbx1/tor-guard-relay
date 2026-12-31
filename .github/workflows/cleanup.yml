@@ -242,6 +242,7 @@ jobs:
         if: inputs.operation != 'rebuild-apply' && vars.RELAY_FLEET_ENGINE_COUNT != ''
         env:
           RELAY_FLEET_ROSTER: ${{ secrets.RELAY_FLEET_ROSTER }}
+          RELAY_FLEET_READ_TOKEN: ${{ secrets.RELAY_FLEET_READ_TOKEN }}
           EXPECTED: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
           OWNER: ${{ github.repository_owner }}
         run: |

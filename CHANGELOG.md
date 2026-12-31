@@ -6,6 +6,8 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ### 🛡️ Fleet protection preview
 
+- Configure private GitHub inventory repositories at enrollment with separate writer credentials and a read-only preview token. Add a six-hour systemd timer and preserve signed HTTPS reporting.
+
 - Verify signed, outbound Docker inventories from enrolled engines during opt-in registry previews. Keep existing pins and require separate operator review.
 - Add a local OCI backup and offline restoration check for both registries' proposed retirement batches. Keep deletion paused.
 
