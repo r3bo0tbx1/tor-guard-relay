@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -61,10 +62,23 @@ class GitHubFleetTests(unittest.TestCase):
         requests = mock.patch.object(github, 'request', side_effect=self.contents)
         self.request = requests.start()
         self.addCleanup(requests.stop)
+        secret = self.root / 'host.secret'
         credential = mock.patch.dict(os.environ, RELAY_FLEET_READ_TOKEN='reader',
-                                     SYSTEMD_CREDENTIAL_SECRET=str(self.root / 'host.secret'))
+                                     SYSTEMD_CREDENTIAL_SECRET=str(secret))
         credential.start()
         self.addCleanup(credential.stop)
+        tool = shutil.which('systemd-creds')
+        version = subprocess.check_output([tool, '--version'], text=True).split()[1]
+        if os.geteuid() != 0 and int(version.split('.')[0]) >= 256:
+            if not shutil.which('fakeroot'):
+                self.fail('Install fakeroot to test host credentials with systemd 256+')
+            wrapper = self.root / 'systemd-creds'
+            wrapper.write_text(f'#!/bin/sh\nexec fakeroot -- {shlex.quote(tool)} "$@"\n')
+            wrapper.chmod(0o700)
+            os.environ['PATH'] = str(self.root) + os.pathsep + os.environ['PATH']
+            subprocess.run(['systemd-creds', 'setup'], check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE)
+            secret.chmod(0o400)
         self.policy = dict(POLICY, deletion_paused=True, protected_digests=[digest('rollback')])
 
     def enroll(self, slot):
@@ -184,7 +198,6 @@ class GitHubFleetTests(unittest.TestCase):
             subprocess.run(['systemd-analyze', 'verify', *map(str, units.glob('relay-inventory.*'))], check=True)
         subprocess.run(['/usr/bin/python3', '-BEs', 'fleet_reports.py', 'send', '--help'],
                        cwd=root / 'usr/local/lib/relay-inventory', stdout=subprocess.DEVNULL, check=True)
-
 
     def test_bad_credentials_and_plaintext_enrollment_fail_closed(self):
         report, _, key, _ = self.enroll('01')
