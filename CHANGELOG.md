@@ -4,6 +4,11 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ## [Unreleased]
 
+### 🧹 Registry recovery
+
+- Verify OCI attestation indexes against the selected image graph during backup and offline restore.
+- Rehearse selected Docker Hub and GHCR batches during manual `rebuild-plan` and include a recovery receipt in the preview artifact.
+
 ### 🛡️ Signed fleet protection and opt-in registry cleanup
 
 - Configure private GitHub inventory repositories at enrollment with separate writer credentials and a read-only preview token. Add a six-hour systemd timer and preserve signed HTTPS reporting.

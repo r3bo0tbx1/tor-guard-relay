@@ -8,37 +8,63 @@ import tempfile
 from registry_tools import Client, sha256
 
 DIGEST = re.compile('sha256:[0-9a-f]{64}')
+REF_NAME = 'org.opencontainers.image.ref.name'
+OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
+ATTESTATION = 'application/vnd.docker.attestation.manifest.v1+json'
 
 
-def verify(layout, root):
+def verify(layout, root, tag='backup'):
     if not DIGEST.fullmatch(root):
         raise ValueError('Invalid root digest')
     entries = json.loads((layout / 'index.json').read_text())['manifests']
-    if len(entries) != 1 or entries[0]['digest'] != root:
+    by_tag = {entry.get('annotations', {}).get(REF_NAME): entry for entry in entries}
+    if len(by_tag) != len(entries) or tag not in by_tag or by_tag[tag]['digest'] != root:
         raise ValueError('OCI root changed')
-    checked = set()
+    primary = by_tag.pop(tag)
+    checked = {}
 
-    def visit(item, manifest):
+    def blob(item):
         digest = item['digest']
         if not DIGEST.fullmatch(digest):
             raise ValueError('Invalid OCI descriptor')
         path = layout / 'blobs' / 'sha256' / digest[7:]
         if path.stat().st_size != item['size'] or sha256(path) != digest[7:]:
             raise ValueError('Corrupt OCI content')
-        if not manifest:
-            return
-        checked.add(digest)
-        doc = json.loads(path.read_bytes())
+        return path
+
+    def visit(item):
+        doc = json.loads(blob(item).read_bytes())
+        checked[item['digest']] = doc
         if 'manifests' in doc:
             for child in doc['manifests']:
-                visit(child, True)
+                visit(child)
         else:
-            visit(doc['config'], False)
+            blob(doc['config'])
             for layer in doc['layers']:
-                visit(layer, False)
+                blob(layer)
 
-    visit(entries[0], True)
-    return checked
+    visit(primary)
+    for name, index in by_tag.items():
+        if not isinstance(name, str) or not re.fullmatch('sha256-[0-9a-f]{64}', name):
+            raise ValueError('Unexpected OCI reference')
+        subject = 'sha256:' + name[7:]
+        if subject not in checked or index['mediaType'] != OCI_INDEX:
+            raise ValueError('Unrelated OCI referrer index')
+        doc = json.loads(blob(index).read_bytes())
+        refs = doc.get('manifests')
+        if (doc.get('mediaType') != OCI_INDEX or doc.get('schemaVersion') != 2
+                or not refs or len({ref['digest'] for ref in refs}) != len(refs)):
+            raise ValueError('Invalid OCI referrer index')
+        for ref in refs:
+            attestation = checked.get(ref['digest'], {})
+            target = attestation.get('subject', {})
+            if (ref.get('artifactType') != ATTESTATION or attestation.get('artifactType') != ATTESTATION
+                    or ref['mediaType'] != attestation['mediaType'] or target.get('digest') != subject
+                    or target['mediaType'] != checked[subject]['mediaType']):
+                raise ValueError('Unexpected OCI attestation')
+            blob(ref)
+            blob(target)
+    return set(checked)
 
 
 def rehearse(client, source, destination, root):
@@ -76,7 +102,7 @@ def recover(plan, directory, owner, *, offline=False):
             with tempfile.TemporaryDirectory() as tmp:
                 restored = Path(tmp) / 'restored'
                 rehearse(client, ref, f'ocidir://{restored}:restored', root)
-                verify(restored, root)
+                verify(restored, root, 'restored')
             completed.append({'registry': registry, 'digest': root, 'layout': layout.name})
         if not targets <= covered:
             raise ValueError('Incomplete recovery coverage')

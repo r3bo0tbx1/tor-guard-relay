@@ -288,7 +288,18 @@ jobs:
           python3 scripts/release/prune-rebuilds.py --fleet --owner "$GITHUB_REPOSITORY_OWNER" \
             --catalog retention-builds.json --policy build/registry-retention.json \
             --legacy build/retired-image-builds.json --output rebuild-retention.json
-      - name: 📎 Retain protection, preview and deletion evidence
+      - name: 📦 Rehearse recovery of both proposed registry batches
+        if: inputs.operation == 'rebuild-plan'
+        run: |
+          set -euo pipefail
+          python3 scripts/release/registry_recovery.py --owner "$GITHUB_REPOSITORY_OWNER" \
+            --preview rebuild-retention.json --directory "$RUNNER_TEMP/preview-oci" \
+            > "$RUNNER_TEMP/recovery-rehearsal.json"
+          mv "$RUNNER_TEMP/recovery-rehearsal.json" recovery-rehearsal.json
+          jq -r 'if (.restored | length) == 0 then "No batch selected. Recovery was not exercised."
+                 else "Verified offline recovery for these image roots", (.restored[] | "- \(.registry)@\(.digest)") end' \
+            recovery-rehearsal.json >> "$GITHUB_STEP_SUMMARY"
+      - name: 📎 Retain protection, preview and recovery evidence
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -298,6 +309,7 @@ jobs:
             retention-readiness.json
             retention-builds.json
             rebuild-retention.json
+            recovery-rehearsal.json
             retention-publication/published-manifests.json
           retention-days: 90
       - name: 🔐 Remove temporary registry credentials

@@ -1,5 +1,6 @@
 """Exercise signed previews and disposable offline OCI recovery."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -55,6 +56,73 @@ class SignedFleetTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fleet.transfer({'url': url, 'token': 'example'})
             conn.assert_called_once()
+
+
+class AttestationLayoutTests(unittest.TestCase):
+    def blob(self, doc):
+        raw = json.dumps(doc).encode()
+        identity = hashlib.sha256(raw).hexdigest()
+        (self.blobs / identity).write_bytes(raw)
+        return {'mediaType': doc.get('mediaType', 'application/vnd.oci.empty.v1+json'),
+                'digest': 'sha256:' + identity, 'size': len(raw)}
+
+    def index(self, manifests, tag):
+        desc = self.blob(dict(schemaVersion=2, mediaType=recovery.OCI_INDEX, manifests=manifests))
+        return dict(desc, annotations={recovery.REF_NAME: tag})
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.layout = Path(tmp.name)
+        self.blobs = self.layout / 'blobs/sha256'
+        self.blobs.mkdir(parents=True)
+        children, self.refs = [], []
+        for arch in ('amd64', 'arm64'):
+            subject = self.blob(dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json',
+                                     config=self.blob(dict(architecture=arch)), layers=[]))
+            attestation = self.blob(dict(schemaVersion=2, mediaType=subject['mediaType'], subject=subject,
+                                         artifactType=recovery.ATTESTATION, config=self.blob({}),
+                                         layers=[self.blob(dict(predicate=arch))]))
+            children.extend([subject, attestation])
+            self.refs.append(self.index([dict(attestation, artifactType=recovery.ATTESTATION)],
+                                        subject['digest'].replace(':', '-')))
+        self.children = children
+        self.root = self.index(children, 'backup')
+
+    def verify(self, entries, tag='backup'):
+        (self.layout / 'index.json').write_text(json.dumps({'manifests': entries}))
+        return recovery.verify(self.layout, self.root['digest'], tag)
+
+    def test_only_the_named_graph_counts_towards_recovery(self):
+        expected = {item['digest'] for item in [self.root, *self.children]}
+        self.assertEqual(self.verify([*self.refs, self.root]), expected)
+        self.assertEqual(self.verify([self.root]), expected)
+        restored = dict(self.root, annotations={recovery.REF_NAME: 'restored'})
+        self.assertEqual(self.verify([restored, *self.refs], 'restored'), expected)
+
+    def test_reject_unrelated_or_ambiguous_entries(self):
+        other = self.index([], 'sha256-' + '0' * 64)
+        wrong = dict(self.root, annotations={recovery.REF_NAME: 'other'})
+        for entries in (self.refs, [wrong], [self.root, wrong], [self.root, self.root],
+                        [self.root, self.refs[0], self.refs[0]], [self.root, other],
+                        [dict(self.root, digest=digest('other-root'))]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                self.verify(entries)
+
+    def test_reject_empty_duplicate_foreign_or_cross_architecture_referrers(self):
+        name = self.refs[0]['annotations'][recovery.REF_NAME]
+        own = dict(self.children[1], artifactType=recovery.ATTESTATION)
+        other = dict(self.children[3], artifactType=recovery.ATTESTATION)
+        for refs in ([], [own, own], [other], [dict(own, digest=digest('foreign'))],
+                     [dict(own, artifactType='unknown')], [dict(own, size=0)]):
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                self.verify([self.root, self.index(refs, name)])
+
+    def test_reject_corrupted_referrer_index(self):
+        path = self.blobs / self.refs[0]['digest'][7:]
+        path.write_bytes(b'x' * path.stat().st_size)
+        with self.assertRaisesRegex(ValueError, 'Corrupt'):
+            self.verify([self.root, *self.refs])
 
 
 class RecoveryTests(unittest.TestCase):

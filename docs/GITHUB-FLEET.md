@@ -50,6 +50,15 @@ sudo systemctl enable --now relay-inventory.timer
 systemctl list-timers relay-inventory.timer --all
 ```
 
+For a local snapshot on any enrolled host with `jq` installed, run the collector alone. This command reads running and stopped containers. It does not sign or upload anything.
+
+```bash
+sudo /usr/bin/python3 -IB /usr/local/lib/relay-inventory/relay-image-protection.py \
+  --owner r3bo0tbx1 | jq -e '{observed_at, relay_containers, protected_image_ids, protected_digests}'
+```
+
+The count includes containers that share an image, so two relays can show one image ID. Check the last successful submission separately with `sudo journalctl -u relay-inventory.service -n 10 --no-pager`. Keep the signing pipeline unchanged.
+
 The timer runs at 00, 06, 12 and 18 UTC with up to ten minutes of jitter. It catches up after downtime. Failed runs retry at five-minute intervals, limited to three starts per hour. Each attempt reads the current file again. Inspect failures with `sudo journalctl -u relay-inventory.service -n 20 --no-pager`.
 
 ## 3. 🛡️ Connect the protected preview
