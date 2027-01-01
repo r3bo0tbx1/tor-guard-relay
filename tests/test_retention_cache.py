@@ -75,16 +75,17 @@ class CacheTests(unittest.TestCase):
                 if key not in bodies:
                     self.send_error(404)
                     return
+                body = bodies[key]
                 requests.append((self.command, ref))
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/vnd.oci.image.index.v1+json')
-                self.send_header('Docker-Content-Digest', key)
-                self.send_header('Content-Length', str(len(bodies[key])))
+                self.send_header('Docker-Content-Digest', 'sha256:' + hashlib.sha256(body).hexdigest())
+                self.send_header('Content-Length', str(len(body)))
                 self.send_header('RateLimit-Remaining', f'{Registry.remaining};w=21600')
                 self.end_headers()
                 if self.command == 'GET':
                     Registry.remaining -= 1
-                    self.wfile.write(bodies[key])
+                    self.wfile.write(body)
 
             do_GET = do_HEAD
 
