@@ -59,6 +59,11 @@ def check_notice(repository, url, policy, legacy, now, fetch=api):
             or issue.get('user', {}).get('type') != 'User'
             or marker(policy, legacy) not in (issue.get('body') or '').splitlines()):
         return {'due': False, 'reason': 'Notice is closed, untrusted or does not match the reviewed retention contract'}
+    if rebuild.backlog_limit():
+        published = issue['body'].replace('\r\n', '\n').strip()
+        reviewed = (Path(__file__).resolve().parents[2] / 'docs/REGISTRY-RETIREMENT-NOTICE.md').read_text(encoding='utf-8')
+        if published != reviewed.strip() or '**Additional cleanup**' not in published:
+            return {'due': False, 'reason': 'Backlog cleanup requires the exact reviewed additional cleanup notice'}
     created, edited = rebuild.stamp(issue['created_at']), rebuild.stamp(issue['updated_at'])
     if edited < created or created > now or edited > now:
         raise ValueError('Invalid retirement notice publication timestamps')
@@ -72,7 +77,7 @@ def check_notice(repository, url, policy, legacy, now, fetch=api):
 
 def history(repository, current_run, acknowledged, fetch=api):
     """Durable deployment records survive artifact expiry and lost runners."""
-    latest = None
+    latest = latest_interruption = None
     page = 1
     while True:
         records = fetch(f'repos/{repository}/deployments?environment={ENVIRONMENT}&task=registry-retention&per_page=100&page={page}')
@@ -87,15 +92,17 @@ def history(repository, current_run, acknowledged, fetch=api):
             statuses = fetch(f'repos/{repository}/deployments/{record["id"]}/statuses?per_page=100')
             complete = bool(statuses) and statuses[0]['state'] == 'success'
             if not complete and record['id'] not in acknowledged:
-                return latest, f'Reconcile interrupted cleanup deployment {record["id"]} (run {payload["run_id"]}) before acknowledging it in the policy'
+                return latest, latest_interruption, f'Reconcile interrupted cleanup deployment {record["id"]} (run {payload["run_id"]}) before acknowledging it in the policy'
             # Count an acknowledged attempt too: reconciliation is not permission
             # to retry immediately. Failed requests can complete asynchronously.
             finished = rebuild.stamp(statuses[0]['created_at'] if statuses else record['created_at'])
             latest = max(latest, finished) if latest else finished
+            if not complete:
+                latest_interruption = max(latest_interruption, finished) if latest_interruption else finished
         if len(records) < 100:
             break
         page += 1
-    return latest, None
+    return latest, latest_interruption, None
 
 
 def evaluate(repository, policy, legacy, url, now, current_run=0, fetch=api):
@@ -124,18 +131,24 @@ def eligibility(repository, policy, legacy, url, now, current_run=0, fetch=api):
     result['deployment_protection'] = protection
     if not result['due']:
         return result
-    last, blocked = history(repository, current_run, policy['automatic']['acknowledged_failed_deployments'], fetch)
+    last, interruption, blocked = history(repository, current_run, policy['automatic']['acknowledged_failed_deployments'], fetch)
     if blocked:
         return {**result, 'due': False, 'reason': blocked}
-    if last:
-        next_run = last + timedelta(days=policy['automatic']['interval_days'])
-        if last > now:
-            raise ValueError('Automatic cleanup history is in the future')
+    if last and last > now:
+        raise ValueError('Automatic cleanup history is in the future')
+    limit = rebuild.backlog_limit()
+    if limit:
+        result['backlog_graphs'] = limit
+    wait_from = interruption if limit else last
+    if wait_from:
+        next_run = wait_from + timedelta(days=policy['automatic']['interval_days'])
         result['next_cleanup_at'] = next_run.isoformat()
         if now < next_run:
             return {**result, 'due': False, 'reason': 'Waiting for the 14-day cleanup interval'}
     if not protection['ready']:
         return {**result, 'due': False, 'reason': protection['reason']}
+    if limit:
+        return {**result, 'reason': 'A reviewed backlog batch is eligible subject to exact plan and recovery checks'}
     return {**result, 'reason': 'Notice, interval and deployment protection permit a fresh cleanup plan'}
 
 
@@ -159,11 +172,14 @@ def start(repository, plan_sha256, contract_sha256):
     revision = sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     if run <= 0 or not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('Automatic apply requires a trusted workflow revision and run')
+    payload = {'schema': 1, 'run_id': run, 'plan_sha256': plan_sha256, 'contract_sha256': contract_sha256}
+    if limit := rebuild.backlog_limit():
+        payload.update(operation='backlog-apply', backlog_graphs=limit)
     record = post(f'repos/{repository}/deployments', {
         'ref': revision, 'task': 'registry-retention', 'environment': ENVIRONMENT,
         'auto_merge': False, 'required_contexts': [], 'production_environment': False,
         'transient_environment': False, 'description': 'Guarded automatic registry retention',
-        'payload': {'schema': 1, 'run_id': run, 'plan_sha256': plan_sha256, 'contract_sha256': contract_sha256}})
+        'payload': payload})
     identity = record['id']
     if type(identity) is not int or identity <= 0:
         raise ValueError('No durable automatic cleanup identity was created')
@@ -201,23 +217,27 @@ def main():
     legacy = json.loads(args.legacy.read_text(encoding='utf-8'))
     if args.notice_draft:
         validate_settings(policy)
+        timing = policy['automatic']
         text = ('# 🧹 Container image retention notice\n\n'
-                'We are enabling automatic cleanup of reviewed older container images. '
-                'The first cleanup cannot occur before 14 full days after this notice is published; '
-                'editing this notice restarts that window. Later cleanup runs are at least 14 days apart.\n\n'
-                'Current stable/edge images, both AMD64 and ARM64 architecture graphs, original-release '
-                'images and reviewed deployment/rollback digests remain protected. '
-                'At least two recent builds are kept; superseded recorded builds must be at least 14 days old.\n\n'
+                'We retire older container images from Docker Hub and GHCR. '
+                f'We wait {timing["migration_days"]} full days after publishing or editing this notice before removing any eligible images.\n\n'
+                f'**Scheduled cleanups** are at least {timing["interval_days"]} days apart.\n\n'
+                '**Additional cleanup** may take place between scheduled runs whenever maintainers deem it necessary, '
+                'for example to clear a backlog or manage storage. Each additional batch requires a reviewed deletion plan '
+                'and the same image age, deployment protection and recovery checks. The workflow may enforce a longer wait.\n\n'
+                'We protect current stable and edge images, their AMD64 and ARM64 components, original releases '
+                'and reviewed deployment and rollback digests. '
+                f'We keep at least {policy["keep_builds"]} recent builds per variant. '
+                f'Superseded builds must be at least {policy["grace_days"]} days old before removal.\n\n'
                 'The exact initial legacy digest list is in '
                 '[build/retired-image-builds.json](https://github.com/' + args.repository +
                 '/blob/main/build/retired-image-builds.json). '
-                'This notice authorizes that reviewed list and the rolling retention policy, '
-                'not arbitrary untagged images.\n\n'
+                'Only those reviewed digests and superseded builds covered by the rolling retention policy are eligible.\n\n'
                 'Operators pinned to older digests should migrate or request protection before the window ends. '
                 'Fresh pulls of retired digests will fail, including on ARM64. Running containers alone '
                 'do not guarantee a future pull. Verify encrypted recovery backups and relay fingerprints when upgrading.\n\n'
-                'Deletion remains conditional on fresh complete deployment protection, successful publication/security '
-                'evidence and live registry checks. Interrupted cleanup requires reconciliation. '
+                'Before each batch, we verify fresh fleet reports, publication and security evidence, '
+                'live registry data and an offline restore of the selected images. Interrupted cleanup requires reconciliation. '
                 'GitHub releases, source tags and uploaded release assets remain available.\n\n' + marker(policy, legacy) + '\n')
         args.notice_draft.write_text(text, encoding='utf-8', newline='\n')
         return

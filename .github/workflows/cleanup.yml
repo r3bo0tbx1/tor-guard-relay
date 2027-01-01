@@ -6,9 +6,14 @@ on:
         description: 'Inventory or notice-gated retention of reviewed legacy images and rebuilds'
         type: choice
         default: inventory
-        options: [inventory, rebuild-plan, rebuild-apply, automatic-run]
+        options: [inventory, rebuild-plan, rebuild-apply, automatic-run, backlog-plan, backlog-apply]
+      backlog_graphs:
+        description: 'Backlog only. Maximum image graphs per registry. Match the reviewed preview.'
+        type: choice
+        options: ['1', '2', '3', '4', '5']
+        default: '1'
       plan_sha256:
-        description: 'For rebuild-apply only: SHA256 from the reviewed rebuild-plan artifact'
+        description: 'For rebuild-apply or backlog-apply. SHA256 from the matching reviewed preview.'
         type: string
         default: ''
   schedule:
@@ -23,7 +28,8 @@ jobs:
     name: ⏳ Check the published notice and cleanup interval
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run' || inputs.operation == 'rebuild-apply')
+      (github.event.schedule == '17 6 * * *' || inputs.operation == 'automatic-run' ||
+       inputs.operation == 'rebuild-apply' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'backlog-apply'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,6 +46,9 @@ jobs:
       - name: ⏳ Verify notice publication, interval and deployment protection
         id: gate
         env: &fleet_environment
+          RETENTION_OPERATION: ${{ inputs.operation }}
+          RETENTION_BACKLOG_GRAPHS: ${{ inputs.backlog_graphs }}
+          RETENTION_PLAN_SHA256: ${{ inputs.plan_sha256 }}
           RELAY_FLEET_ENGINE_COUNT: ${{ vars.RELAY_FLEET_ENGINE_COUNT }}
           RELAY_FLEET_ROSTER: ${{ secrets.RELAY_FLEET_ROSTER }}
           RELAY_FLEET_READ_TOKEN: ${{ secrets.RELAY_FLEET_READ_TOKEN }}
@@ -65,13 +74,13 @@ jobs:
           echo "::error::No registry deletions authorized. Check the gate summary."
           exit 1
   automatic-apply:
-    name: 🧹 Automatic retirement after the notice window
+    name: 🧹 Apply one protected retirement batch
     needs: automatic-gate
     if: >-
       github.ref == 'refs/heads/main' && needs.automatic-gate.result == 'success' &&
       needs.automatic-gate.outputs.due == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.operation == 'backlog-apply' && 300 || 120 }}
     permissions:
       contents: read
       actions: read
@@ -87,6 +96,9 @@ jobs:
       OWNER: ${{ github.repository_owner }}
       REGISTRY_RETIREMENT_NOTICE_URL: ${{ vars.REGISTRY_RETIREMENT_NOTICE_URL }}
     steps:
+      - name: ⏱️ Track the backlog job budget
+        if: inputs.operation == 'backlog-apply'
+        run: echo "RETENTION_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - name: 📥 Check out current protection under the publication lock
         uses: actions/checkout@v7.0.1
         with:
@@ -163,13 +175,15 @@ jobs:
           path: ${{ runner.temp }}/relay-manifests.json
           key: relay-manifests-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 🔎 Require the exact manual preview when requested
-        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true' && inputs.operation == 'rebuild-apply'
+        if: >-
+          steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true' &&
+          (inputs.operation == 'rebuild-apply' || inputs.operation == 'backlog-apply')
         env:
           REVIEWED: ${{ inputs.plan_sha256 }}
           ACTUAL: ${{ steps.preview.outputs.sha256 }}
         run: |
           [[ "$REVIEWED" =~ ^[a-f0-9]{64}$ && "$REVIEWED" == "$ACTUAL" ]] || {
-            echo "::error::Plan changed. Review a fresh rebuild-plan."
+            echo "::error::Plan changed. Review a fresh preview for the selected operation."
             exit 1
           }
       - name: 📎 Save the exact intent before any registry deletion
@@ -237,7 +251,9 @@ jobs:
     outputs:
       plan_ready: ${{ steps.preview.outputs.plan_ready }}
     name: 🛡️ Preserve deployed images and review old rebuilds
-    if: github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan')
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan' ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'backlog-plan'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -310,7 +326,7 @@ jobs:
             --legacy build/retired-image-builds.json --output rebuild-retention.json
       - *save_manifests
       - name: 📦 Rehearse recovery of both proposed registry batches
-        if: inputs.operation == 'rebuild-plan' && steps.preview.outputs.plan_ready == 'true'
+        if: (inputs.operation == 'rebuild-plan' || inputs.operation == 'backlog-plan') && steps.preview.outputs.plan_ready == 'true'
         run: |
           set -euo pipefail
           python3 scripts/release/registry_recovery.py --owner "$GITHUB_REPOSITORY_OWNER" \

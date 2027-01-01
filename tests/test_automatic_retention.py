@@ -19,6 +19,9 @@ auto = load('automatic_retention_tests', 'scripts/release/automatic-retention.py
 REPOSITORY = 'fixture/tor-guard-relay'
 URL = 'https://github.com/' + REPOSITORY + '/issues/1'
 LEGACY = {'registry': 'fixture/onion-relay', 'builds': []}
+BACKLOG = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main',
+           'GITHUB_SHA': 'a' * 40, 'GITHUB_RUN_ATTEMPT': '1', 'RETENTION_OPERATION': 'backlog-apply',
+           'RETENTION_BACKLOG_GRAPHS': '2', 'RETENTION_PLAN_SHA256': 'f' * 64}
 
 
 @contextmanager
@@ -65,6 +68,19 @@ class NoticeAPI:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_generated_notice_matches_checked_in_policy_and_timing(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = Path(tmp) / 'notice.md'
+            args = ['retention', '--repository', 'r3bo0tbx1/tor-guard-relay',
+                    '--policy', str(root / 'build/registry-retention.json'),
+                    '--legacy', str(root / 'build/retired-image-builds.json'),
+                    '--output', str(Path(tmp) / 'gate.json'), '--notice-draft', str(draft)]
+            with mock.patch.object(sys, 'argv', args):
+                auto.main()
+            self.assertEqual(draft.read_text(encoding='utf-8'),
+                             (root / 'docs/REGISTRY-RETIREMENT-NOTICE.md').read_text(encoding='utf-8'))
+
     def test_quota_deferrals_cannot_reach_recovery_apply_or_evidence_archive(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
         apply, rest = workflow.split('\n  automatic-apply:', 1)[1].split('\n  rebuild-retention:', 1)
@@ -87,7 +103,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn(': write', job)
         preview, upload = job.split('uses: actions/upload-artifact@', 1)
         self.assertLess(preview.index('prune-rebuilds.py'), preview.index('registry_recovery.py'))
-        self.assertIn("if: inputs.operation == 'rebuild-plan'", preview)
+        self.assertIn("inputs.operation == 'rebuild-plan' || inputs.operation == 'backlog-plan'", preview)
         self.assertIn('--preview rebuild-retention.json --directory "$RUNNER_TEMP/preview-oci"', preview)
         self.assertIn('recovery-rehearsal.json', upload)
         self.assertNotIn('preview-oci', upload)
@@ -95,6 +111,10 @@ class WorkflowTests(unittest.TestCase):
     def test_every_apply_requires_fleet_and_downloaded_recovery(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
         self.assertEqual(workflow.count('--apply'), 1)
+        self.assertIn("inputs.operation == 'rebuild-apply' || inputs.operation == 'backlog-apply'", workflow)
+        self.assertIn('RETENTION_OPERATION: ${{ inputs.operation }}', workflow)
+        self.assertIn('RETENTION_PLAN_SHA256: ${{ inputs.plan_sha256 }}', workflow)
+        self.assertIn('RETENTION_BACKLOG_GRAPHS: ${{ inputs.backlog_graphs }}', workflow)
         for line in workflow.splitlines():
             if 'prune-rebuilds.py' in line or 'automatic-retention.py' in line:
                 self.assertIn('--fleet', line)
@@ -268,6 +288,58 @@ class AutomaticClockTests(unittest.TestCase):
         self.assertFalse(post.call_args.args[1]['auto_inactive'])
 
 
+@mock.patch.dict(os.environ, BACKLOG)
+class BacklogGateTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1]
+        self.policy = policy()
+        self.legacy = json.loads((root / 'build/retired-image-builds.json').read_text())
+        self.api = NoticeAPI(self.policy)
+        self.api.issue['body'] = (root / 'docs/REGISTRY-RETIREMENT-NOTICE.md').read_text(encoding='utf-8')
+        self.api.record(1, days=1)
+
+    def gate(self):
+        return auto.evaluate(REPOSITORY, self.policy, self.legacy, URL, NOW, 123, self.api)
+
+    def test_only_backlog_can_follow_a_recent_success(self):
+        self.assertTrue(self.gate()['due'])
+        for mode in ('', 'automatic-run', 'rebuild-apply'):
+            with mock.patch.dict(os.environ, RETENTION_OPERATION=mode):
+                self.assertEqual(self.gate()['state'], 'waiting')
+
+    def test_no_dispatch_shortcuts(self):
+        for name, value in [('GITHUB_RUN_ATTEMPT', '2'), ('GITHUB_EVENT_NAME', 'schedule'),
+                            ('GITHUB_REF', 'refs/heads/fork'), ('GITHUB_SHA', ''),
+                            ('RETENTION_PLAN_SHA256', ''), ('RETENTION_PLAN_SHA256', 'x' * 64),
+                            ('RETENTION_BACKLOG_GRAPHS', '0'), ('RETENTION_BACKLOG_GRAPHS', '6')]:
+            with self.subTest(name=name, value=value), mock.patch.dict(os.environ, {name: value}), \
+                    self.assertRaises(ValueError):
+                self.gate()
+
+    def test_exact_notice_and_full_window_still_required(self):
+        self.assertTrue(self.gate()['due'])
+        self.api.issue['updated_at'] = (NOW - timedelta(days=14) + timedelta(seconds=1)).isoformat()
+        self.assertEqual(self.gate()['state'], 'waiting')
+        self.api.issue['updated_at'] = self.api.issue['created_at']
+        self.api.issue['body'] = auto.marker(self.policy, self.legacy)
+        self.assertEqual(self.gate()['state'], 'blocked')
+
+    def test_interruption_cooldown_survives_a_later_success(self):
+        self.api.record(2, 'failure', days=13)
+        self.assertEqual(self.gate()['state'], 'interrupted')
+        self.policy['automatic']['acknowledged_failed_deployments'] = [2]
+        self.assertEqual(self.gate()['state'], 'waiting')
+        self.api.statuses[2][0]['created_at'] = (NOW - timedelta(days=14)).isoformat()
+        self.assertTrue(self.gate()['due'])
+
+    def test_pause_and_stale_signed_reports_block_backlog(self):
+        self.policy['deletion_paused'] = True
+        self.assertEqual(self.gate()['state'], 'paused')
+        self.policy.update(deletion_paused=False, fleet_revision='f' * 64,
+                           deployment_reviewed_at=(NOW - timedelta(hours=13)).isoformat())
+        self.assertEqual(self.gate()['state'], 'blocked')
+
+
 class LegacyScopeTests(unittest.TestCase):
     def setUp(self):
         self.registry = 'fixture/onion-relay'
@@ -391,8 +463,8 @@ class AutomaticApplyTests(unittest.TestCase):
             else:
                 rebuild.main()
 
-    def prepare(self):
-        self.invoke(self.arguments)
+    def prepare(self, preview_options=()):
+        self.invoke([*self.arguments, *preview_options])
         fingerprint = json.loads((self.directory / 'result.json').read_text())['plan_sha256']
         automatic = mock.Mock()
         automatic.evaluate.return_value = {'due': True, 'contract_sha256': '2' * 64, 'notice_updated_at': 'original'}
@@ -417,6 +489,76 @@ class AutomaticApplyTests(unittest.TestCase):
                 self.invoke(args + cache, automatic)
             automatic.start.assert_not_called()
             self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_backlog_review_is_scoped_to_operation_source_and_size(self):
+        args, automatic = self.prepare()
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'):
+            os.environ['RETENTION_OPERATION'] = 'backlog-plan'
+            self.invoke(self.arguments + cache)
+            plan = json.loads((self.directory / 'result.json').read_text())
+            self.assertEqual([len(row['batch_roots']) for row in plan['registries']], [2, 2])
+            self.assertNotEqual(plan['plan_sha256'], args[-1])
+            args[-1] = plan['plan_sha256']
+            with self.assertRaisesRegex(ValueError, 'guarded workflow'):
+                self.invoke(args + cache, automatic)
+            os.environ['RETENTION_OPERATION'] = 'backlog-apply'
+            with self.assertRaisesRegex(ValueError, 'unchanged reviewed preview'):
+                self.invoke(args + cache, automatic)
+            os.environ['RETENTION_PLAN_SHA256'] = plan['plan_sha256']
+            for field, value in [('GITHUB_SHA', 'b' * 40), ('RETENTION_BACKLOG_GRAPHS', '1')]:
+                with mock.patch.dict(os.environ, {field: value}), self.assertRaisesRegex(ValueError, 'unchanged reviewed'):
+                    self.invoke(args + cache, automatic)
+            automatic.start.assert_not_called()
+            self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_backlog_checks_budget_and_offline_restore_before_intent(self):
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=200) as quota, \
+                mock.patch.object(rebuild.time, 'time', return_value=20000):
+            os.environ['RETENTION_OPERATION'] = 'backlog-plan'
+            args, automatic = self.prepare(cache)
+            plan = json.loads((self.directory / 'result.json').read_text())
+            os.environ.update(RETENTION_OPERATION='backlog-apply', RETENTION_PLAN_SHA256=plan['plan_sha256'],
+                              RETENTION_STARTED_AT='2200')
+            with self.assertRaisesRegex(ValueError, 'Insufficient job time'):
+                self.invoke(args + cache, automatic)
+            os.environ['RETENTION_STARTED_AT'] = '19000'
+            for remaining in (None, 20):
+                quota.return_value = remaining
+                with self.assertRaisesRegex(ValueError, 'quota'):
+                    self.invoke(args + cache, automatic)
+            automatic.start.assert_not_called()
+            self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+            quota.return_value = 200
+            self.recovery.reset_mock()
+            self.invoke(args + cache, automatic)
+            self.assertTrue(self.recovery.call_args.kwargs['offline'])
+            automatic.finish.assert_called_once_with(REPOSITORY, 99, 'success')
+            for fixture, report in zip((self.hub, self.ghcr), plan['registries']):
+                self.assertEqual(len(fixture.deletions), len(report['manifest_targets']) + len(report['package_targets']))
+                self.assertTrue(set(report['protected']['manifests']) <= set(fixture.manifests))
+
+    def test_completed_batch_cannot_authorize_next_batch(self):
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=180), \
+                mock.patch.object(rebuild.time, 'time', return_value=20000):
+            os.environ.update(RETENTION_OPERATION='backlog-plan', RETENTION_BACKLOG_GRAPHS='1')
+            args, automatic = self.prepare(cache)
+            os.environ.update(RETENTION_OPERATION='backlog-apply', RETENTION_PLAN_SHA256=args[-1],
+                              RETENTION_STARTED_AT='19000')
+            self.invoke(args + cache, automatic)
+            first = (list(self.hub.deletions), list(self.ghcr.deletions))
+            self.assertTrue(all(first))
+            with self.assertRaisesRegex(ValueError, 'unchanged reviewed preview'):
+                self.invoke(args + cache, automatic)
+            automatic.start.assert_called_once()
+            self.assertEqual(first, (self.hub.deletions, self.ghcr.deletions))
+            next_plan = json.loads((self.directory / 'result.json').read_text())
+            self.assertNotEqual(next_plan['plan_sha256'], args[-1])
+            self.assertTrue(all(r['batch_roots'] for r in next_plan['registries']))
 
     def test_429_after_intent_preserves_interrupted_status(self):
         args, automatic = self.prepare()

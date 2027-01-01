@@ -9,16 +9,48 @@ import os
 from pathlib import Path
 import re
 import subprocess as sp
+import time
 
 from registry_tools import ARCHES, VARIANTS, Client, architecture_digests, is_ghcr
 from fleet_reports import FleetGuard, MAX_REPORT_AGE
-from retention_cache import HubCache, QuotaDeferred, output, report as planning_message
+from retention_cache import HubCache, QuotaDeferred, RESERVE, remaining_pulls, output, report as planning_message
 import registry_recovery
 
 spec = importlib.util.spec_from_file_location('retired_images', Path(__file__).with_name('prune-old-images.py'))
 prune = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(prune)
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+def backlog_limit():
+    operation = os.environ.get('RETENTION_OPERATION', '')
+    if operation not in ('backlog-plan', 'backlog-apply'):
+        return None
+    limit = os.environ.get('RETENTION_BACKLOG_GRAPHS', '')
+    if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or os.environ.get('GITHUB_REF') != 'refs/heads/main'
+            or not re.fullmatch('[0-9a-f]{40}', os.environ.get('GITHUB_SHA', ''))
+            or not re.fullmatch('[1-5]', limit)):
+        raise ValueError('Backlog cleanup requires a manual main dispatch with one to five graphs per registry')
+    if operation == 'backlog-apply' and (os.environ.get('GITHUB_RUN_ATTEMPT') != '1'
+            or not re.fullmatch('[0-9a-f]{64}', os.environ.get('RETENTION_PLAN_SHA256', ''))):
+        raise ValueError('Start a new backlog-apply dispatch with the reviewed backlog-plan SHA256')
+    return int(limit)
+
+
+def check_backlog_budget(client, hub, reports, verification_seconds):
+    started = int(os.environ.get('RETENTION_STARTED_AT', '0'))
+    elapsed = time.time() - started
+    estimate = 0
+    for report, seconds in zip(reports, verification_seconds, strict=True):
+        count = len(report['manifest_targets']) + len(report['package_targets'])
+        # Full checks at entry and exit, and on both sides of every removal.
+        estimate += (2 + 2 * count) * seconds + 30 * count
+    if elapsed < 0 or elapsed + estimate * 1.25 + 600 >= 300 * 60:
+        raise ValueError('Insufficient job time before intent. Review a smaller backlog batch.')
+    remaining = remaining_pulls(client, hub)
+    if remaining is None or remaining <= RESERVE + len(reports[0]['manifest_targets']):
+        raise ValueError('Insufficient confirmed Docker Hub quota before backlog intent')
 
 
 class RetentionClient(Client):
@@ -423,6 +455,10 @@ def main():
     parser.add_argument('--manifest-cache', type=Path, help='Verified Docker Hub manifest cache file')
     parser.add_argument('--defer-on-quota', action='store_true', help='Report a deferred preview without emitting a plan')
     args = parser.parse_args()
+    limit = backlog_limit()
+    if limit and (not args.fleet or not args.legacy or args.ghcr_inventory or not args.manifest_cache
+                  or (args.apply and (not args.automatic or os.environ['RETENTION_OPERATION'] != 'backlog-apply'))):
+        raise ValueError('Backlog cleanup requires the guarded workflow and live fleet, quota and registry checks')
     if args.defer_on_quota and (args.apply or not args.manifest_cache or args.output.exists()):
         raise ValueError('Quota deferral requires a cached preview with a fresh output path')
     if not re.fullmatch(r'[a-zA-Z0-9-]+', args.owner):
@@ -437,6 +473,7 @@ def main():
         policy = fleet.snapshot(now)
         print('Verified all enrolled engine reports.')
     validate_policy(policy, now, args.apply)
+    planning_policy = dict(policy, max_graphs_per_registry=limit, backlog_source=os.environ['GITHUB_SHA']) if limit else policy
     if args.apply and policy.get('deletion_paused') is not False:
         raise ValueError('Registry deletion is paused. Only read-only previews are available.')
     legacy = json.loads(args.legacy.read_text(encoding='utf-8')) if args.legacy else None
@@ -471,9 +508,9 @@ def main():
     hub = args.owner.lower() + '/onion-relay'
     ghcr = 'ghcr.io/' + hub
     packages = SavedPackages() if args.ghcr_inventory else prune.Packages(ghcr)
-    github_plan = plan_registry(client, ghcr, catalog, policy, now, packages, legacy)
+    github_plan = plan_registry(client, ghcr, catalog, planning_policy, now, packages, legacy)
     try:
-        hub_plan = plan_hub(client, hub, catalog, policy, now, legacy, args.manifest_cache)
+        hub_plan = plan_hub(client, hub, catalog, planning_policy, now, legacy, args.manifest_cache)
     except QuotaDeferred as error:
         if not args.defer_on_quota:
             raise SystemExit(str(error) + ' No deletion started.') from None
@@ -483,13 +520,15 @@ def main():
                          'Retry after quota replenishes. The next run will recheck all live protections.')
         return
     reports = [hub_plan, github_plan]
-    fingerprint = hash_json({'policy': policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
+    fingerprint = hash_json({'policy': planning_policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
                              'releases_before': before, 'registries': reports})
     protection = deployment_protection(policy, now)
     paused = policy.get('deletion_paused') is not False
     result = {'plan_sha256': fingerprint, 'deployment_review_complete': protection['ready'],
               'deployment_protection': protection, 'deletion_paused': paused,
               'releases_before': before, 'registries': reports, 'completed': False, 'automatic_gate': gate}
+    if limit:
+        result.update(backlog_graphs=limit, backlog_source=planning_policy['backlog_source'])
 
     def save():
         temp = args.output.with_suffix('.partial')
@@ -507,6 +546,8 @@ def main():
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
             summary.write(f"## 🛡️ Rebuild retention preview\n\nPlan SHA256: `{fingerprint}`\n\n")
+            if limit:
+                summary.write(f"Backlog batch · up to {limit} image graphs per registry. Review each root before applying.\n\n")
             summary.write(f"Deployment coverage verified: **{protection['ready']}** · Deletion paused: **{paused}**\n\n")
             summary.write(protection['reason'] + '\n\n')
             for report in reports:
@@ -516,14 +557,21 @@ def main():
             summary.write('\n📎 Review the protection graphs and limitations in the retained artifact before any removal.\n')
     if args.apply:
         confirm_plan(fingerprint, args.confirm_plan)
+        if limit:
+            confirm_plan(fingerprint, os.environ['RETENTION_PLAN_SHA256'])
+        verification_seconds = []
         for report in reports:
+            started = time.monotonic()
             verify(client, report, prune.Packages(report['registry']) if is_ghcr(report['registry']) else None)
             verify_layers(client, report)
+            verification_seconds.append(time.monotonic() - started)
         deployment = None
         if automatic and any(report['manifest_targets'] or report['package_targets'] for report in reports):
             if not args.recovery_dir:
                 raise ValueError('Missing independent recovery batch')
             registry_recovery.recover(result, args.recovery_dir, args.owner.lower(), offline=True)
+            if limit:
+                check_backlog_budget(client, hub, reports, verification_seconds)
             fleet.recheck(policy, datetime.now(timezone.utc))
             if authorize() != gate:
                 raise ValueError('Retirement authorization changed during planning')

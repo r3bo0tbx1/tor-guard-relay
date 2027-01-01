@@ -6,6 +6,8 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ### 🧹 Registry recovery
 
+- Add manual `backlog-plan` and `backlog-apply` for one reviewed batch of up to five image graphs per registry. Keep scheduled timing and require quota, time, notice, fleet and recovery checks before deletion.
+- Clarify when maintainers may request additional reviewed cleanups and document the interval the workflow currently enforces.
 - Reuse SHA256-verified Docker Hub manifests across retention runs and confirm each cached digest against the live registry.
 - Save partial scans when pull quota runs low. Defer both registries together until a complete plan is available.
 - Verify OCI attestation indexes against the selected image graph during backup and offline restore.
