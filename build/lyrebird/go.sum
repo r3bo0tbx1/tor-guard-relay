@@ -248,11 +248,13 @@ github.com/xtaci/kcp-go/v5 v5.7.12 h1:IFpYMV50bC9ek7rMqhm6XCA/6Xb610CCEpsSe+LR/p
 github.com/xtaci/kcp-go/v5 v5.7.12/go.mod h1:NohtyW0xWfIfbsNHvBuBuwikF+GTUm5d0Z8P//Hzysc=
 github.com/xtaci/kcp-go/v5 v5.7.13/go.mod h1:/XxB444Ba9+brkNPmxpIbVCDscXoG1cebaeR6eqWC74=
 github.com/xtaci/kcp-go/v5 v5.7.14/go.mod h1:/XxB444Ba9+brkNPmxpIbVCDscXoG1cebaeR6eqWC74=
+github.com/xtaci/kcp-go/v5 v5.7.15/go.mod h1:/XxB444Ba9+brkNPmxpIbVCDscXoG1cebaeR6eqWC74=
 github.com/xtaci/lossyconn v1.1.1 h1:VpQcz358ck3I51bmgmT6d8RO55yDJm4tj60YycbB0ew=
 github.com/xtaci/lossyconn v1.1.1/go.mod h1:HpMP7DB2CyokmAh4lp0EQnnWhmycP/TvwBGzvuie+H0=
 github.com/xtaci/smux v1.5.63 h1:8cNmpUGXZ2KLEYhmg6ekWDvJGR0WVaqFWfL2fpJc/+U=
 github.com/xtaci/smux v1.5.63/go.mod h1:iXG0QkHKuC3VhfJ6TkRx+tl0QfQs+TEzKT+ziIqjoqU=
 github.com/xtaci/smux v1.5.64/go.mod h1:YwZfnrfu9h0jfK3UFRKTMztxBQnCybtMD97MiSHU+jA=
+github.com/xtaci/smux v1.5.65/go.mod h1:YwZfnrfu9h0jfK3UFRKTMztxBQnCybtMD97MiSHU+jA=
 github.com/xtaci/xlib-go v1.0.6 h1:NOi1oiI9QTynkKDQ5V8fZ6ydhtUrkGBT+sa1guHKIHQ=
 github.com/xtaci/xlib-go v1.0.6/go.mod h1:5J4vrn7sMuGy9N/uhR1R4Ig0VhyVHss0pdnyzDIKGKo=
 github.com/xtaci/xlib-go v1.0.7/go.mod h1:5J4vrn7sMuGy9N/uhR1R4Ig0VhyVHss0pdnyzDIKGKo=
