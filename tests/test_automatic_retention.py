@@ -65,6 +65,21 @@ class NoticeAPI:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_quota_deferrals_cannot_reach_recovery_apply_or_evidence_archive(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
+        apply, rest = workflow.split('\n  automatic-apply:', 1)[1].split('\n  rebuild-retention:', 1)
+        preview, archive = rest.split('\n  archive-evidence:', 1)
+        self.assertIn("needs.rebuild-retention.outputs.plan_ready == 'true'", archive)
+        for job in (apply, preview):
+            self.assertIn('--defer-on-quota', job)
+            self.assertLess(job.index('restore_manifests'), job.index('id: preview'))
+            self.assertLess(job.index('id: preview'), job.index('save_manifests'))
+            for step in job.split('\n      - ')[1:]:
+                if 'registry_recovery.py' in step or '--apply' in step or 'id: backup' in step:
+                    self.assertIn("steps.preview.outputs.plan_ready == 'true'", step)
+        self.assertEqual(apply.count('--manifest-cache "$RUNNER_TEMP/relay-manifests.json"'), 2)
+        self.assertIn("steps.preview.outputs.cache_changed == 'true'", apply)
+
     def test_manual_preview_rehearses_before_uploading_only_the_receipt_and_metadata(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
         job = workflow.split('\n  rebuild-retention:', 1)[1].split('\n  archive-evidence:', 1)[0]
@@ -388,6 +403,37 @@ class AutomaticApplyTests(unittest.TestCase):
         automatic.start.side_effect = start
         return self.arguments + ['--apply', '--automatic', '--recovery-dir', str(self.directory / 'readback'),
                                  '--confirm-plan', fingerprint], automatic
+
+    def test_quota_stops_preview_and_apply_before_intent(self):
+        out = self.directory / 'outputs'
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        with mock.patch.dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=''), \
+                mock.patch.object(rebuild.HubCache, 'probe', side_effect=rebuild.QuotaDeferred('low quota')):
+            self.invoke(self.arguments + cache + ['--defer-on-quota'])
+            self.assertEqual(out.read_text(), 'plan_ready=false\n')
+            self.assertFalse((self.directory / 'result.json').exists())
+            args, automatic = self.prepare()
+            with self.assertRaisesRegex(SystemExit, 'low quota'):
+                self.invoke(args + cache, automatic)
+            automatic.start.assert_not_called()
+            self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_429_after_intent_preserves_interrupted_status(self):
+        args, automatic = self.prepare()
+        call = self.hub.run
+
+        def fail(*parts):
+            if parts[:2] == ('manifest', 'delete'):
+                raise sp.CalledProcessError(1, parts, stderr='[http 429]')
+            return call(*parts)
+
+        self.hub.run = fail
+        with self.assertRaises(sp.CalledProcessError):
+            self.invoke(args, automatic)
+        automatic.finish.assert_called_once_with(REPOSITORY, 99, 'failure')
+        result = json.loads((self.directory / 'result.json').read_text())
+        self.assertTrue(result['interrupted'])
+        self.assertEqual(result['registries'][0]['attempts'][0]['status'], 'requested')
 
     def test_static_approval_and_missing_recovery_cannot_authorize_removal(self):
         args, automatic = self.prepare()

@@ -140,16 +140,30 @@ jobs:
         run: |
           python3 scripts/release/collect-retention-builds.py --repository "$REPOSITORY" \
             --readiness retention-readiness.json --current retention-publication/published-manifests.json --output retention-builds.json
+      - &restore_manifests
+        name: 📥 Restore Docker Hub manifest cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/relay-manifests.json
+          key: relay-manifests-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: relay-manifests-v1-
       - name: 🔎 Generate the fresh protected deletion plan
         if: steps.gate.outputs.due == 'true'
         id: preview
         env: *fleet_environment
         run: |
           python3 scripts/release/prune-rebuilds.py --fleet --owner "$OWNER" --catalog retention-builds.json \
-            --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-retention-preview.json
-          python3 -c 'import json,os; p=json.load(open("automatic-retention-preview.json")); open(os.environ["GITHUB_OUTPUT"], "a").write("sha256=" + p["plan_sha256"] + "\n")'
+            --policy build/registry-retention.json --manifest-cache "$RUNNER_TEMP/relay-manifests.json" --defer-on-quota \
+            --legacy build/retired-image-builds.json --output automatic-retention-preview.json
+      - &save_manifests
+        name: 💾 Save verified Docker Hub manifests
+        if: "!cancelled() && steps.preview.outputs.cache_changed == 'true'"
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/relay-manifests.json
+          key: relay-manifests-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: 🔎 Require the exact manual preview when requested
-        if: steps.gate.outputs.due == 'true' && inputs.operation == 'rebuild-apply'
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true' && inputs.operation == 'rebuild-apply'
         env:
           REVIEWED: ${{ inputs.plan_sha256 }}
           ACTUAL: ${{ steps.preview.outputs.sha256 }}
@@ -159,7 +173,7 @@ jobs:
             exit 1
           }
       - name: 📎 Save the exact intent before any registry deletion
-        if: steps.gate.outputs.due == 'true'
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: automatic-retention-intent
@@ -168,14 +182,14 @@ jobs:
             automatic-retention-preview.json
           retention-days: 90
       - name: 📦 Back up both proposed batches and rehearse recovery
-        if: steps.gate.outputs.due == 'true'
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true'
         run: |
           python3 scripts/release/registry_recovery.py --owner "$OWNER" --preview automatic-retention-preview.json \
             --directory "$RUNNER_TEMP/retention-oci"
           cp automatic-retention-preview.json "$RUNNER_TEMP/retention-oci/preview.json"
       - name: 📎 Preserve recovery layouts before any deletion
         id: backup
-        if: steps.gate.outputs.due == 'true'
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: registry-recovery-${{ github.run_id }}-${{ github.run_attempt }}
@@ -184,14 +198,14 @@ jobs:
           compression-level: 0
           retention-days: 90
       - name: 📥 Retrieve the independent recovery copy
-        if: steps.gate.outputs.due == 'true' && steps.backup.outputs.artifact-id != ''
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true' && steps.backup.outputs.artifact-id != ''
         uses: actions/download-artifact@v8.0.2
         with:
           artifact-ids: ${{ steps.backup.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/recovery-readback
       - name: 🧹 Revalidate both registries, offline recovery and fleet before removal
-        if: steps.gate.outputs.due == 'true'
+        if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true'
         env: *fleet_environment
         run: |
           set -euo pipefail
@@ -199,6 +213,7 @@ jobs:
           PLAN_SHA256=$(python3 -c 'import json; print(json.load(open("automatic-retention-preview.json"))["plan_sha256"])')
           python3 scripts/release/prune-rebuilds.py --fleet --owner "$OWNER" --catalog retention-builds.json \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json \
+            --manifest-cache "$RUNNER_TEMP/relay-manifests.json" \
             --recovery-dir "$RUNNER_TEMP/recovery-readback" --output automatic-retention-result.json \
             --apply --automatic --confirm-plan "$PLAN_SHA256"
       - name: 📎 Retain the result and preservation evidence
@@ -219,6 +234,8 @@ jobs:
         run: |
           if [ -n "${REGCTL_CONFIG:-}" ]; then rm -f -- "$REGCTL_CONFIG"; fi
   rebuild-retention:
+    outputs:
+      plan_ready: ${{ steps.preview.outputs.plan_ready }}
     name: 🛡️ Preserve deployed images and review old rebuilds
     if: github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan')
     runs-on: ubuntu-latest
@@ -282,14 +299,18 @@ jobs:
           python3 scripts/release/collect-retention-builds.py --repository "$REPOSITORY" \
             --readiness retention-readiness.json --current retention-publication/published-manifests.json \
             --output retention-builds.json
+      - *restore_manifests
       - name: 🛡️ Verify signed fleet reports and preview both registries
+        id: preview
         env: *fleet_environment
         run: |
           python3 scripts/release/prune-rebuilds.py --fleet --owner "$GITHUB_REPOSITORY_OWNER" \
             --catalog retention-builds.json --policy build/registry-retention.json \
+            --manifest-cache "$RUNNER_TEMP/relay-manifests.json" --defer-on-quota \
             --legacy build/retired-image-builds.json --output rebuild-retention.json
+      - *save_manifests
       - name: 📦 Rehearse recovery of both proposed registry batches
-        if: inputs.operation == 'rebuild-plan'
+        if: inputs.operation == 'rebuild-plan' && steps.preview.outputs.plan_ready == 'true'
         run: |
           set -euo pipefail
           python3 scripts/release/registry_recovery.py --owner "$GITHUB_REPOSITORY_OWNER" \
@@ -319,7 +340,7 @@ jobs:
   archive-evidence:
     name: 📚 Preserve verified publication identities
     needs: rebuild-retention
-    if: github.ref == 'refs/heads/main' && github.event.schedule == '43 5 * * 1'
+    if: github.ref == 'refs/heads/main' && github.event.schedule == '43 5 * * 1' && needs.rebuild-retention.outputs.plan_ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
