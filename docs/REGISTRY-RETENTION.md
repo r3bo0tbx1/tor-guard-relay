@@ -10,7 +10,9 @@ This cleanup targets reviewed old **registry image manifests in Docker Hub and G
 
 **⏸️ Cleanup is opt-in.** Both manual and scheduled deletion require the Actions repository variable `RELAY_RETENTION_ENABLED` to equal `true` and the [retention policy](../build/registry-retention.json) to set `deletion_paused` to `false`. Leave the variable unset until you have verified fleet coverage and recovery. To pause, remove the variable and cancel any active or queued apply run. Reconcile any recorded attempts before restarting.
 
-The **🗑️🧹** workflow runs a weekly inventory and preview, plus a daily eligibility check. The public notice must be at least 14 days old. After a batch, the next one must wait at least 14 days. Every enrolled engine must have a valid signed report no more than 12 hours old.
+The **🗑️🧹** workflow runs a weekly inventory and preview, plus a daily eligibility check. Each publication or edit of the [public notice](REGISTRY-RETIREMENT-NOTICE.md) starts a 14-day migration window. Every enrolled engine must have a valid signed report no more than 12 hours old.
+
+Scheduled cleanup, `automatic-run` and `rebuild-apply` wait at least 14 days after a completed batch. For extra maintenance between successful batches, use [reviewed backlog cleanup](#reviewed-backlog-cleanup). Editing the notice restarts the migration window for every mode.
 
 ```mermaid
 flowchart TD
@@ -57,7 +59,7 @@ A nonempty apply creates a `registry-retention` deployment record before deletio
 
 | State | What to do |
 | --- | --- |
-| ⏸️ `paused` | Review the preview. Both apply paths are disabled. |
+| ⏸️ `paused` | Review the preview. All deletion paths are disabled. |
 | ⏳ `waiting` | Wait for the notice or interval deadline. |
 | 🚫 `blocked` | Check the notice and fleet evidence. |
 | ⚠️ `interrupted` | Reconcile the previous attempt before retrying. |
@@ -169,6 +171,19 @@ A complete deployment review covers the maintainer's known fleet; it cannot disc
 6. For each batch the job uploads `registry-recovery-<run>-<attempt>` for up to 90 days, downloads it and restores both registries’ selected graphs offline before starting the durable deletion record. Inspect confirmed removals and verify retained pulls. Keep independent backups for longer-term recovery.
 
 GitHub release notes, source tags and uploaded assets are preserved. They are not backups of container layer data.
+
+### Reviewed backlog cleanup
+
+Use this when eligible builds accumulate faster than scheduled cleanup removes them. Each manual dispatch can apply **one reviewed batch** across Docker Hub and GHCR. It can follow a successful cleanup without waiting another 14 days. The scheduled interval then starts from the latest successful nonempty batch.
+
+1. Open **Actions → 🗑️🧹 → Run workflow** on `main`. Select `backlog-plan` and choose `backlog_graphs` from 1 to 5. Start with **1**. This caps image graphs per registry. An index can include multiple architecture and attestation manifests.
+2. Wait for the read-only preview to finish. In **rebuild-retention**, require a ready `automatic-gate.json`, a complete `rebuild-retention.json` and a matching `recovery-rehearsal.json`. Check every selected root and target, protected tags and fleet coverage. Stop on a warning about quota deferral, an empty batch, a missing receipt or a failed restore.
+3. After review, start a **new** `backlog-apply` on `main` with the same graph limit and the full `plan_sha256` from that backlog preview. A normal rebuild preview cannot authorize this path. A change to the source revision, graph limit, fleet snapshot or plan requires a new preview.
+4. Inspect the result and recovery artifacts before starting another batch. Never rerun the apply job. Reconcile any interrupted attempt first. Repeat from step 1 for every additional batch.
+
+The exact published notice must match the [reviewed notice](REGISTRY-RETIREMENT-NOTICE.md). The migration window, minimum image age, pause switch, reconciliation wait, publication lock, signed fleet reports and independent recovery checks still apply. Acknowledged interruptions retain their full waiting period.
+
+Backlog apply has a five-hour job limit. Before recording deletion intent it estimates the time required for repeated registry checks, reserves a safety margin and confirms Docker Hub quota. If the batch cannot fit, review a smaller one. If quota is missing or low, wait before retrying. A timeout or failure after intent still requires reconciliation.
 
 ### 📦 Rehearse recovery before any retirement
 

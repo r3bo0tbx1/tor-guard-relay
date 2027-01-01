@@ -12,6 +12,12 @@ RESERVE = 20
 UNKNOWN_BUDGET = 120
 
 
+def remaining_pulls(client, repository):
+    headers = client.run('manifest', 'head', repository + ':latest', '--format', 'raw-headers')
+    values = re.findall(r'(?im)^ratelimit-remaining:[ \t]*(\d+)\b', headers)
+    return min(map(int, values), default=None)
+
+
 class QuotaDeferred(Exception):
     """Planning must stop before publishing a plan or recording deletion intent."""
 
@@ -54,10 +60,9 @@ class HubCache:
         self.initial = set(self.entries)
 
     def probe(self, client):
-        headers = client.run('manifest', 'head', self.repository + ':latest', '--format', 'raw-headers')
-        values = re.findall(r'(?im)^ratelimit-remaining:[ \t]*(\d+)\b', headers)
-        if values:
-            self.remaining = min(map(int, values))
+        remaining = remaining_pulls(client, self.repository)
+        if remaining is not None:
+            self.remaining = remaining
         if self.remaining is not None and self.remaining <= RESERVE:
             raise QuotaDeferred(f'Docker Hub reports {self.remaining} pulls remaining. Reserving {RESERVE}.')
         self.next_probe = self.downloads + 16

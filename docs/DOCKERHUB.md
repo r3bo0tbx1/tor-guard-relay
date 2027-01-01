@@ -50,7 +50,7 @@ Stable uses **Alpine 3.25.1**. Validated manual and scheduled rebuilds from main
 
 Retired container tags can be removed while [historical GitHub releases and their SBOM/security assets](https://github.com/r3bo0tbx1/tor-guard-relay/releases) remain available. Keep a verified current image digest for rollback.
 
-🛡️ [Registry retention](https://github.com/r3bo0tbx1/tor-guard-relay/blob/main/docs/REGISTRY-RETENTION.md) previews superseded rebuilds while preserving current image indexes and their untagged AMD64/ARM64 children, original-release images and reviewed deployment/rollback digests. Weekly previews continue; automatic cleanup waits 14 days after the published notice and runs at most every 14 days with fresh deployment protection and an unchanged plan.
+🛡️ [Registry retention](https://github.com/r3bo0tbx1/tor-guard-relay/blob/main/docs/REGISTRY-RETENTION.md) protects current image indexes, untagged AMD64/ARM64 components, original releases and reviewed deployment and rollback digests. After the 14-day notice window, scheduled cleanups are at least 14 days apart. Maintainers may review additional batches as needed. Each batch requires fresh fleet evidence, a matching plan and verified recovery.
 
 ```bash
 docker pull r3bo0tbx1/onion-relay:latest
