@@ -65,6 +65,18 @@ class NoticeAPI:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_manual_preview_rehearses_before_uploading_only_the_receipt_and_metadata(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
+        job = workflow.split('\n  rebuild-retention:', 1)[1].split('\n  archive-evidence:', 1)[0]
+        self.assertNotIn('--apply', job)
+        self.assertNotIn(': write', job)
+        preview, upload = job.split('uses: actions/upload-artifact@', 1)
+        self.assertLess(preview.index('prune-rebuilds.py'), preview.index('registry_recovery.py'))
+        self.assertIn("if: inputs.operation == 'rebuild-plan'", preview)
+        self.assertIn('--preview rebuild-retention.json --directory "$RUNNER_TEMP/preview-oci"', preview)
+        self.assertIn('recovery-rehearsal.json', upload)
+        self.assertNotIn('preview-oci', upload)
+
     def test_every_apply_requires_fleet_and_downloaded_recovery(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
         self.assertEqual(workflow.count('--apply'), 1)
