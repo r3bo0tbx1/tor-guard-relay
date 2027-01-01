@@ -67,6 +67,18 @@ A scheduled pause produces a warning. Blocked or interrupted gates fail the dail
 
 Maintenance authenticates `regctl` directly for Docker Hub and GHCR, with passwords passed through stdin. An isolated temporary client configuration avoids dependence on Docker CLI credentials or credential helpers and is removed after the job. The artifact paths exclude this credential file. The existing publication, protection and exact-plan gates still apply after login.
 
+## 📥 Resume a Docker Hub scan
+
+**A green run with a “Retention deferred” warning is incomplete.** The workflow saves verified progress when possible and skips recovery and deletion for both registries. It records no cleanup attempt and leaves the 14-day interval unchanged. The artifact can still contain readiness metadata.
+
+1. Keep `RELAY_RETENTION_ENABLED` set to `false` during the initial review. Run **🗑️🧹 → rebuild-plan** on `main`.
+2. Check the summary for verified cache hits, new manifest downloads and the remaining pull estimate. If planning deferred, wait for quota to replenish before running a **new** `rebuild-plan`. Large cold scans may take several runs.
+3. Before enabling deletion, review `rebuild-retention.json` and match the plan hash and selected roots against `recovery-rehearsal.json`. An empty receipt provides no recovery evidence. Follow [Review and apply](#-review-and-apply-through-github) for activation and manual confirmation.
+
+The planner checks [Docker Hub pull quota](https://docs.docker.com/docker-hub/usage/pulls/) with a HEAD request before and after the scan, every 16 new manifest downloads and when the estimate reaches the 20-pull reserve. With no quota header it budgets 120 new manifests per scan. A low reading or HTTP 429 during the initial Hub scan defers the preview. The reserve cannot guarantee enough quota for recovery or concurrent clients. Errors during recovery or final apply still fail the run. Reconcile any recorded attempt before retrying.
+
+GitHub Actions caches only public Docker Hub manifest bodies by SHA256. Each restored body must hash to the requested digest and pass a fresh HEAD check. A missing or corrupt entry requires a fresh download. Fleet reports, registry tags, package IDs, credentials, recovery data and deletion decisions stay outside this cache. Cache eviction can slow the next scan without changing eligibility.
+
 ## 🔎 Discover deployed image identities safely
 
 Run this on **each actual relay host**, including engines with stopped relay containers:

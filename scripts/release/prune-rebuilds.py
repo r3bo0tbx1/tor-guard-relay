@@ -12,6 +12,7 @@ import subprocess as sp
 
 from registry_tools import ARCHES, VARIANTS, Client, architecture_digests, is_ghcr
 from fleet_reports import FleetGuard, MAX_REPORT_AGE
+from retention_cache import HubCache, QuotaDeferred, output, report as planning_message
 import registry_recovery
 
 spec = importlib.util.spec_from_file_location('retired_images', Path(__file__).with_name('prune-old-images.py'))
@@ -26,12 +27,18 @@ class RetentionClient(Client):
     def __init__(self, cwd=None, host=None):
         super().__init__(cwd, host)
         self.bodies = {}
+        self.cache = None
 
     def manifest(self, reference):
-        _, separator, digest = reference.rpartition('@')
+        registry, separator, digest = reference.rpartition('@')
         if not separator or not DIGEST.fullmatch(digest):
             raise ValueError('Retention requires a full manifest digest')
-        if digest in self.bodies:
+        cache = self.cache if self.cache and registry == self.cache.repository else None
+        raw = self.bodies.get(digest)
+        disk_hit = raw is None and cache is not None and digest in cache.entries
+        if disk_hit:
+            raw = cache.entries[digest]
+        if raw is not None:
             try:
                 live = self.run('manifest', 'head', reference)
             except sp.CalledProcessError as error:
@@ -40,8 +47,13 @@ class RetentionClient(Client):
             else:
                 if live != digest:
                     raise ValueError('Registry returned a different manifest digest')
-                return json.loads(self.bodies[digest])
+                if disk_hit:
+                    cache.hits += 1
+                    self.bodies[digest] = raw
+                return json.loads(raw)
 
+        if cache:
+            cache.before_get(self)
         try:
             raw = sp.check_output([self.executable, *self.options, 'manifest', 'get',
                                    reference, '--format', 'raw-body'], cwd=self.cwd, stderr=sp.PIPE)
@@ -50,8 +62,30 @@ class RetentionClient(Client):
             raise
         if 'sha256:' + hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError('Registry manifest bytes do not match the requested digest')
+        manifest = json.loads(raw)
+        if cache:
+            cache.remember(digest, raw)
         self.bodies[digest] = raw
-        return json.loads(raw)
+        return manifest
+
+
+def plan_hub(client, hub, catalog, policy, now, legacy, path):
+    if path is None:
+        return plan_registry(client, hub, catalog, policy, now, None, legacy)
+    cache = HubCache(path, hub)
+    client.cache = cache
+    try:
+        cache.probe(client)
+        result = plan_registry(client, hub, catalog, policy, now, None, legacy)
+        cache.probe(client)
+        return result
+    except sp.CalledProcessError as error:
+        if 'http 429' in str(error.stderr).lower():
+            raise QuotaDeferred('Docker Hub returned HTTP 429 during planning.') from None
+        raise
+    finally:
+        client.cache = None
+        cache.finish()
 
 
 def stamp(value):
@@ -386,7 +420,11 @@ def main():
     parser.add_argument('--legacy', type=Path, help='Exact reviewed legacy Hub graph identities')
     parser.add_argument('--automatic', action='store_true', help='Apply only after the live notice, interval and deployment gates')
     parser.add_argument('--ghcr-inventory', type=Path, help='Fresh workflow inventory for local preview only')
+    parser.add_argument('--manifest-cache', type=Path, help='Verified Docker Hub manifest cache file')
+    parser.add_argument('--defer-on-quota', action='store_true', help='Report a deferred preview without emitting a plan')
     args = parser.parse_args()
+    if args.defer_on_quota and (args.apply or not args.manifest_cache or args.output.exists()):
+        raise ValueError('Quota deferral requires a cached preview with a fresh output path')
     if not re.fullmatch(r'[a-zA-Z0-9-]+', args.owner):
         raise ValueError('Invalid registry owner')
     now = datetime.now(timezone.utc)
@@ -430,12 +468,21 @@ def main():
     client = RetentionClient()
     repository = args.owner + '/tor-guard-relay'
     before = prune.release_snapshot(repository)
-    reports = []
     hub = args.owner.lower() + '/onion-relay'
-    for registry in ('ghcr.io/' + hub, hub):
-        packages = (SavedPackages() if args.ghcr_inventory else prune.Packages(registry)) if is_ghcr(registry) else None
-        reports.append(plan_registry(client, registry, catalog, policy, now, packages, legacy))
-    reports.reverse()
+    ghcr = 'ghcr.io/' + hub
+    packages = SavedPackages() if args.ghcr_inventory else prune.Packages(ghcr)
+    github_plan = plan_registry(client, ghcr, catalog, policy, now, packages, legacy)
+    try:
+        hub_plan = plan_hub(client, hub, catalog, policy, now, legacy, args.manifest_cache)
+    except QuotaDeferred as error:
+        if not args.defer_on_quota:
+            raise SystemExit(str(error) + ' No deletion started.') from None
+        output('plan_ready', 'false')
+        print('::warning title=Retention deferred::' + str(error))
+        planning_message(f'### ⏳ Retention deferred\n\n{error} No plan, recovery or deletion. '
+                         'Retry after quota replenishes. The next run will recheck all live protections.')
+        return
+    reports = [hub_plan, github_plan]
     fingerprint = hash_json({'policy': policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
                              'releases_before': before, 'registries': reports})
     protection = deployment_protection(policy, now)
@@ -450,6 +497,9 @@ def main():
         temp.replace(args.output)
 
     save()
+    if not args.apply:
+        output('sha256', fingerprint)
+        output('plan_ready', 'true')
     print(f'Preview SHA256: {fingerprint}', flush=True)
     for report in reports:
         print(f"{report['registry']}: {report['eligible_count']} potential targets, "

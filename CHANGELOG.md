@@ -6,6 +6,8 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ### 🧹 Registry recovery
 
+- Reuse SHA256-verified Docker Hub manifests across retention runs and confirm each cached digest against the live registry.
+- Save partial scans when pull quota runs low. Defer both registries together until a complete plan is available.
 - Verify OCI attestation indexes against the selected image graph during backup and offline restore.
 - Rehearse selected Docker Hub and GHCR batches during manual `rebuild-plan` and include a recovery receipt in the preview artifact.
 
