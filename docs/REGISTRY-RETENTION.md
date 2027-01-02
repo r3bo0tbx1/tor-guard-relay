@@ -10,9 +10,9 @@ This cleanup targets reviewed old **registry image manifests in Docker Hub and G
 
 **⏸️ Cleanup is opt-in.** Both manual and scheduled deletion require the Actions repository variable `RELAY_RETENTION_ENABLED` to equal `true` and the [retention policy](../build/registry-retention.json) to set `deletion_paused` to `false`. Leave the variable unset until you have verified fleet coverage and recovery. To pause, remove the variable and cancel any active or queued apply run. Reconcile any recorded attempts before restarting.
 
-The **🗑️🧹** workflow runs a weekly inventory and preview, plus a daily eligibility check. Each publication or edit of the [public notice](REGISTRY-RETIREMENT-NOTICE.md) starts a 14-day migration window. Every enrolled engine must have a valid signed report no more than 12 hours old.
+The **🗑️🧹** workflow runs a weekly inventory and preview, plus a daily eligibility check. New or expanded scopes require 14 full days of [public notice](REGISTRY-RETIREMENT-NOTICE.md). Every enrolled engine must have a valid signed report no more than 12 hours old.
 
-Scheduled cleanup, `automatic-run` and `rebuild-apply` wait at least 14 days after a completed batch. For extra maintenance between successful batches, use [reviewed backlog cleanup](#reviewed-backlog-cleanup). Editing the notice restarts the migration window for every mode.
+Scheduled cleanup, `automatic-run` and `rebuild-apply` wait at least 14 days after a completed batch or notice edit. For extra maintenance between successful batches, use [reviewed backlog cleanup](#reviewed-backlog-cleanup).
 
 ```mermaid
 flowchart TD
@@ -173,6 +173,8 @@ A complete deployment review covers the maintainer's known fleet; it cannot disc
 GitHub release notes, source tags and uploaded assets are preserved. They are not backups of container layer data.
 
 ### Reviewed backlog cleanup
+
+Only the exact timing amendment to issue #127 can use the original migration window. The `automatic.backlog_migration` record pins the issue ID, amended text, unchanged contract and [first successful retirement](https://github.com/r3bo0tbx1/tor-guard-relay/actions/runs/53144459951). GitHub must confirm that the recorded deployment started after the original 14 days and succeeded before the edit. The gate records `prior_migration_deployment` when this rule applies. A changed legacy list, different notice or unverified deployment cannot use this proof. Remove the record when replacing this notice or expanding scope.
 
 Use this when eligible builds accumulate faster than scheduled cleanup removes them. Each manual dispatch can apply **one reviewed batch** across Docker Hub and GHCR. It can follow a successful cleanup without waiting another 14 days. The scheduled interval then starts from the latest successful nonempty batch.
 

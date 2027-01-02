@@ -6,6 +6,7 @@ Current source: <!-- RELAY_VERSION -->v2.2.1<!-- /RELAY_VERSION -->. Historical 
 
 ### 🧹 Registry recovery
 
+- Allow reviewed backlog batches to use the completed migration window for the unchanged October scope after verifying the exact timing amendment and prior successful deployment. Scheduled cleanup still waits after edits.
 - Add manual `backlog-plan` and `backlog-apply` for one reviewed batch of up to five image graphs per registry. Keep scheduled timing and require quota, time, notice, fleet and recovery checks before deletion.
 - Clarify when maintainers may request additional reviewed cleanups and document the interval the workflow currently enforces.
 - Reuse SHA256-verified Docker Hub manifests across retention runs and confirm each cached digest against the live registry.

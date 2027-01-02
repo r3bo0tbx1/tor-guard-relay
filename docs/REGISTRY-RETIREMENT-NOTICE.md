@@ -1,8 +1,10 @@
 # 🧹 Container image retention notice
 
-We retire older container images from Docker Hub and GHCR. We wait 14 full days after publishing or editing this notice before removing any eligible images.
+**Timing change for existing images.** The previous notice promised a new wait after every edit. We are shortening that wait for the scope first announced in October 2026. Once the revised workflow is in place, maintainers may resume reviewed backlog cleanup immediately, including before January 15, 2027. The [first successful cleanup](https://github.com/r3bo0tbx1/tor-guard-relay/actions/runs/53144459951) covered the same retention rules and legacy list. If you rely on an older digest, migrate or request protection now.
 
-**Scheduled cleanups** are at least 14 days apart.
+We retire older container images from Docker Hub and GHCR. New or expanded retirement scopes require 14 full days of public notice.
+
+**Scheduled cleanups** are at least 14 days apart and wait 14 days after a notice edit.
 
 **Additional cleanup** may take place between scheduled runs whenever maintainers deem it necessary, for example to clear a backlog or manage storage. Each additional batch requires a reviewed deletion plan and the same image age, deployment protection and recovery checks. The workflow may enforce a longer wait.
 

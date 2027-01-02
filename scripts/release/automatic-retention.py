@@ -46,6 +46,36 @@ def validate_settings(policy):
     rebuild.validate_policy(policy, datetime.now(timezone.utc))
 
 
+def prior_migration(repository, issue, policy, fingerprint, created, edited, fetch):
+    proof = policy['automatic'].get('backlog_migration')
+    if not proof:
+        return None
+    body = issue['body'].replace('\r\n', '\n').strip()
+    if (issue.get('id') != proof['issue_id'] or fingerprint != proof['contract_sha256']
+            or hashlib.sha256(body.encode()).hexdigest() != proof['notice_sha256']):
+        return None
+    identity = proof['deployment_id']
+    if type(identity) is not int or identity <= 0:
+        raise ValueError('Invalid migration evidence deployment')
+    path = f'repos/{repository}/deployments/{identity}'
+    record = fetch(path)
+    payload = record.get('payload') or {}
+    if (record.get('id') != identity or record.get('task') != 'registry-retention'
+            or record.get('environment') != ENVIRONMENT or record.get('creator', {}).get('login') != 'github-actions[bot]'
+            or payload.get('schema') != 1 or payload.get('contract_sha256') != fingerprint
+            or payload.get('run_id') != proof['run_id']):
+        return None
+    statuses = fetch(path + '/statuses?per_page=100')
+    if (not statuses or statuses[0]['state'] != 'success'
+            or statuses[0].get('log_url') != f"https://github.com/{repository}/actions/runs/{proof['run_id']}"):
+        return None
+    start = rebuild.stamp(record['created_at'])
+    finish = rebuild.stamp(statuses[0]['created_at'])
+    if created + timedelta(days=policy['automatic']['migration_days']) <= start <= finish < edited:
+        return identity
+    return None
+
+
 def check_notice(repository, url, policy, legacy, now, fetch=api):
     match = re.fullmatch(r'https://github\.com/' + re.escape(repository) + r'/issues/([1-9][0-9]*)', url or '')
     if not match:
@@ -59,7 +89,8 @@ def check_notice(repository, url, policy, legacy, now, fetch=api):
             or issue.get('user', {}).get('type') != 'User'
             or marker(policy, legacy) not in (issue.get('body') or '').splitlines()):
         return {'due': False, 'reason': 'Notice is closed, untrusted or does not match the reviewed retention contract'}
-    if rebuild.backlog_limit():
+    backlog = rebuild.backlog_limit()
+    if backlog:
         published = issue['body'].replace('\r\n', '\n').strip()
         reviewed = (Path(__file__).resolve().parents[2] / 'docs/REGISTRY-RETIREMENT-NOTICE.md').read_text(encoding='utf-8')
         if published != reviewed.strip() or '**Additional cleanup**' not in published:
@@ -67,12 +98,16 @@ def check_notice(repository, url, policy, legacy, now, fetch=api):
     created, edited = rebuild.stamp(issue['created_at']), rebuild.stamp(issue['updated_at'])
     if edited < created or created > now or edited > now:
         raise ValueError('Invalid retirement notice publication timestamps')
-    # Edits conservatively restart the window; an earlier manually entered date
-    # can never accelerate retirement. All dates are server-issued UTC values.
-    deadline = max(created, edited) + timedelta(days=policy['automatic']['migration_days'])
-    return {'due': now >= deadline, 'reason': 'Notice window complete' if now >= deadline else 'Waiting for the full notice window',
-            'notice_url': url, 'notice_updated_at': edited.isoformat(),
-            'not_before': deadline.isoformat(), 'contract_sha256': rebuild.hash_json(contract(policy, legacy))}
+    deadline = edited + timedelta(days=policy['automatic']['migration_days'])
+    fingerprint = rebuild.hash_json(contract(policy, legacy))
+    result = {'notice_url': url, 'notice_updated_at': edited.isoformat(), 'contract_sha256': fingerprint}
+    if backlog and now < deadline:
+        evidence = prior_migration(repository, issue, policy, fingerprint, created, edited, fetch)
+        if evidence:
+            result['prior_migration_deployment'] = evidence
+            deadline = edited
+    return {**result, 'due': now >= deadline, 'not_before': deadline.isoformat(),
+            'reason': 'Notice window complete' if now >= deadline else 'Waiting for the full notice window'}
 
 
 def history(repository, current_run, acknowledged, fetch=api):
@@ -218,10 +253,20 @@ def main():
     if args.notice_draft:
         validate_settings(policy)
         timing = policy['automatic']
-        text = ('# 🧹 Container image retention notice\n\n'
+        proof = timing.get('backlog_migration')
+        amendment = ''
+        if proof and proof['contract_sha256'] == rebuild.hash_json(contract(policy, legacy)):
+            amendment = ('**Timing change for existing images.** The previous notice promised a new wait after every edit. '
+                         'We are shortening that wait for the scope first announced in October 2026. '
+                         'Once the revised workflow is in place, maintainers may resume reviewed backlog cleanup immediately, '
+                         'including before January 15, 2027. The [first successful cleanup](https://github.com/'
+                         f"{args.repository}/actions/runs/{proof['run_id']}) covered the same retention rules and legacy list. "
+                         'If you rely on an older digest, migrate or request protection now.\n\n')
+        text = ('# 🧹 Container image retention notice\n\n' + amendment +
                 'We retire older container images from Docker Hub and GHCR. '
-                f'We wait {timing["migration_days"]} full days after publishing or editing this notice before removing any eligible images.\n\n'
-                f'**Scheduled cleanups** are at least {timing["interval_days"]} days apart.\n\n'
+                f'New or expanded retirement scopes require {timing["migration_days"]} full days of public notice.\n\n'
+                f'**Scheduled cleanups** are at least {timing["interval_days"]} days apart and wait '
+                f'{timing["migration_days"]} days after a notice edit.\n\n'
                 '**Additional cleanup** may take place between scheduled runs whenever maintainers deem it necessary, '
                 'for example to clear a backlog or manage storage. Each additional batch requires a reviewed deletion plan '
                 'and the same image age, deployment protection and recovery checks. The workflow may enforce a longer wait.\n\n'
@@ -265,6 +310,8 @@ def main():
                              + args.repository + '/blob/main/docs/REGISTRY-RETENTION.md).\n\n')
             if result.get('not_before'):
                 stream.write('Notice deadline (UTC): `' + result['not_before'] + '`\n')
+            if result.get('prior_migration_deployment'):
+                stream.write(f"\nPrior migration verified against deployment `{result['prior_migration_deployment']}`.\n")
             protection = result['deployment_protection']
             stream.write('\nDeployment protection: ' + protection['reason'] + '\n')
             if protection['reviewed_at']:

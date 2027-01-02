@@ -17,6 +17,13 @@
     "enabled": true,
     "migration_days": 14,
     "interval_days": 14,
+    "backlog_migration": {
+      "issue_id": 6033020734,
+      "deployment_id": 9006091349,
+      "run_id": 53144459951,
+      "contract_sha256": "3b75ea6eea41df1cab1a0ed9f0b4a6af1f8423d8e0f66497465c762359cd7256",
+      "notice_sha256": "c8ef3ca42e990b7c00171c9b5240de49601ef83ec46cbf5ca225fc61a0fddc96"
+    },
     "acknowledged_failed_deployments": []
   }
 }

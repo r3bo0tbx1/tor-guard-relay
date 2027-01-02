@@ -340,6 +340,67 @@ class BacklogGateTests(unittest.TestCase):
         self.assertEqual(self.gate()['state'], 'blocked')
 
 
+@mock.patch.dict(os.environ, BACKLOG)
+class PriorMigrationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1]
+        self.policy = json.loads((root / 'build/registry-retention.json').read_text())
+        self.policy.update(deployment_review_complete=True, deployment_reviewed_at=NOW.isoformat())
+        self.legacy = json.loads((root / 'build/retired-image-builds.json').read_text())
+        proof = self.policy['automatic']['backlog_migration']
+        self.proof = proof
+        self.api = NoticeAPI(self.policy, age=60)
+        self.api.issue.update(id=proof['issue_id'], updated_at=NOW.isoformat(),
+                              body=(root / 'docs/REGISTRY-RETIREMENT-NOTICE.md').read_text(encoding='utf-8'))
+        self.api.record(proof['deployment_id'], days=1, run_id=proof['run_id'])
+        self.record = self.api.records[0]
+        self.record.update(task='registry-retention', environment=auto.ENVIRONMENT, creator={'login': 'github-actions[bot]'})
+        self.record['payload']['contract_sha256'] = proof['contract_sha256']
+        self.status = self.api.statuses[proof['deployment_id']][0]
+        self.status['log_url'] = f"https://github.com/{REPOSITORY}/actions/runs/{proof['run_id']}"
+
+    def gate(self):
+        def fetch(path):
+            if path == f"repos/{REPOSITORY}/deployments/{self.proof['deployment_id']}":
+                return self.record
+            return self.api(path)
+        return auto.evaluate(REPOSITORY, self.policy, self.legacy, URL, NOW, 123, fetch)
+
+    def test_prior_migration_only_allows_reviewed_backlog(self):
+        for mode in ('backlog-plan', 'backlog-apply'):
+            with mock.patch.dict(os.environ, RETENTION_OPERATION=mode):
+                result = self.gate()
+                self.assertTrue(result['due'])
+                self.assertEqual(result['prior_migration_deployment'], self.record['id'])
+        for mode in ('', 'automatic-run', 'rebuild-apply'):
+            with mock.patch.dict(os.environ, RETENTION_OPERATION=mode):
+                self.assertEqual(self.gate()['state'], 'waiting')
+
+    def test_changed_or_unproven_scope_cannot_use_prior_wait(self):
+        for obj, key, value in [(self.api.issue, 'id', 1), (self.proof, 'notice_sha256', '0' * 64),
+                                (self.proof, 'contract_sha256', '0' * 64), (self.record, 'task', 'other'),
+                                (self.record['payload'], 'run_id', 9), (self.record['payload'], 'contract_sha256', '0' * 64),
+                                (self.status, 'state', 'failure'), (self.status, 'log_url', 'other'),
+                                (self.status, 'created_at', NOW.isoformat()),
+                                (self.api.issue, 'created_at', (NOW - timedelta(days=14)).isoformat())]:
+            with self.subTest(key=key), mock.patch.dict(obj, {key: value}):
+                self.assertFalse(self.gate()['due'])
+        self.legacy['builds'].pop()
+        self.assertEqual(self.gate()['state'], 'blocked')
+
+    def test_prior_migration_preserves_interruption_fleet_and_pause_checks(self):
+        self.api.record(2, 'failure', days=1)
+        self.assertEqual(self.gate()['state'], 'interrupted')
+        self.policy['automatic']['acknowledged_failed_deployments'] = [2]
+        self.assertEqual(self.gate()['state'], 'waiting')
+        self.api.records.pop()
+        self.policy['deletion_paused'] = True
+        self.assertEqual(self.gate()['state'], 'paused')
+        self.policy.update(deletion_paused=False, fleet_revision='f' * 64,
+                           deployment_reviewed_at=(NOW - timedelta(hours=13)).isoformat())
+        self.assertEqual(self.gate()['state'], 'blocked')
+
+
 class LegacyScopeTests(unittest.TestCase):
     def setUp(self):
         self.registry = 'fixture/onion-relay'
