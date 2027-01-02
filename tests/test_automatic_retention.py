@@ -108,6 +108,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('recovery-rehearsal.json', upload)
         self.assertNotIn('preview-oci', upload)
 
+    def test_only_successful_apply_can_offer_the_next_read_only_preview(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
+        apply, preview = workflow.split('\n  rebuild-retention:', 1)
+        preview, archive = preview.split('\n  archive-evidence:', 1)
+        self.assertIn('next_preview: ${{ steps.apply.outputs.next_preview }}', apply)
+        self.assertIn('needs: automatic-apply', preview)
+        self.assertIn("needs.automatic-apply.result == 'success' && needs.automatic-apply.outputs.next_preview == 'true'", preview)
+        self.assertIn("!cancelled() && github.ref == 'refs/heads/main'", preview)
+        self.assertIn("!cancelled() && needs.rebuild-retention.result == 'success'", archive)
+        self.assertIn("inputs.operation == 'backlog-apply') && steps.preview.outputs.plan_ready == 'true'", preview)
+        self.assertEqual(preview.count('export RETENTION_OPERATION=backlog-plan'), 2)
+        self.assertNotIn('--apply', preview)
+        self.assertNotIn(': write', preview)
+
     def test_every_apply_requires_fleet_and_downloaded_recovery(self):
         workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/cleanup.yml').read_text(encoding='utf-8')
         self.assertEqual(workflow.count('--apply'), 1)
@@ -554,7 +568,8 @@ class AutomaticApplyTests(unittest.TestCase):
     def test_backlog_review_is_scoped_to_operation_source_and_size(self):
         args, automatic = self.prepare()
         cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
-        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'):
+        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=190):
             os.environ['RETENTION_OPERATION'] = 'backlog-plan'
             self.invoke(self.arguments + cache)
             plan = json.loads((self.directory / 'result.json').read_text())
@@ -601,6 +616,88 @@ class AutomaticApplyTests(unittest.TestCase):
                 self.assertEqual(len(fixture.deletions), len(report['manifest_targets']) + len(report['package_targets']))
                 self.assertTrue(set(report['protected']['manifests']) <= set(fixture.manifests))
 
+    def test_adaptive_preview_picks_smaller_exact_plan_and_does_not_expand_on_apply(self):
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        outputs = self.directory / 'outputs'
+        with mock.patch.dict(os.environ, BACKLOG, GITHUB_OUTPUT=str(outputs), GITHUB_STEP_SUMMARY=''), \
+                mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=30) as quota, \
+                mock.patch.object(rebuild.time, 'time', return_value=20000):
+            os.environ['RETENTION_OPERATION'] = 'backlog-plan'
+            args, automatic = self.prepare(cache)
+            plan = json.loads((self.directory / 'result.json').read_text())
+            self.assertEqual(plan['backlog_graphs'], 2)
+            self.assertEqual([len(row['batch_roots']) for row in plan['registries']], [1, 1])
+            os.environ.update(RETENTION_OPERATION='backlog-apply', RETENTION_PLAN_SHA256=args[-1],
+                              RETENTION_STARTED_AT='19000')
+            quota.return_value = 26
+            (self.directory / 'result.json').unlink()
+            self.invoke(self.arguments + cache + ['--defer-on-quota'])
+            self.assertFalse((self.directory / 'result.json').exists())
+            quota.return_value = 190
+            self.invoke(self.arguments + cache, automatic)
+            self.assertEqual(json.loads((self.directory / 'result.json').read_text()), plan)
+            self.invoke(args + cache, automatic)
+            result = json.loads((self.directory / 'result.json').read_text())
+            self.assertTrue(result['completed'])
+            self.assertIn('next_preview=true', outputs.read_text())
+            for original, applied in zip(plan['registries'], result['registries'], strict=True):
+                self.assertEqual(original['manifest_targets'], applied['removed_manifests'])
+                self.assertEqual(original['package_targets'], applied['removed_packages'])
+                self.assertGreater(original['deferred_count'], 0)
+
+    def test_adaptive_preview_accounts_for_layers_only_at_boundaries_and_defers_if_too_slow(self):
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=190) as quota, \
+                mock.patch.object(rebuild, 'measure_checks', return_value=[(450, 100)] * 2) as checks:
+            os.environ['RETENTION_OPERATION'] = 'backlog-plan'
+            self.invoke(self.arguments + cache)
+            result = self.directory / 'result.json'
+            plan = json.loads(result.read_text())
+            self.assertEqual([len(row['batch_roots']) for row in plan['registries']], [1, 1])
+            checks.return_value = [(10, 500)] * 2
+            self.invoke(self.arguments + cache)
+            self.assertEqual([len(row['batch_roots']) for row in json.loads(result.read_text())['registries']], [2, 2])
+            result.unlink()
+            for sample, remaining in [(950, 190), (1, None), (1, 29)]:
+                checks.return_value = [(sample, 5)] * 2
+                quota.return_value = remaining
+                self.invoke(self.arguments + cache + ['--defer-on-quota'])
+                self.assertFalse(result.exists())
+            self.assertFalse(self.hub.deletions or self.ghcr.deletions)
+
+    def test_successive_reviewed_batches_drain_only_eligible_graphs(self):
+        cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
+        outputs = self.directory / 'outputs'
+        protected = [dict(fixture.tags) for fixture in (self.hub, self.ghcr)]
+        seen = set()
+        with mock.patch.dict(os.environ, BACKLOG, GITHUB_OUTPUT=str(outputs), GITHUB_STEP_SUMMARY=''), \
+                mock.patch.object(rebuild.HubCache, 'probe'), \
+                mock.patch.object(rebuild, 'remaining_pulls', return_value=30), \
+                mock.patch.object(rebuild.time, 'time', return_value=20000):
+            for step in range(5):
+                os.environ.update(RETENTION_OPERATION='backlog-plan', RETENTION_BACKLOG_GRAPHS='5')
+                args, automatic = self.prepare(cache)
+                plan = json.loads((self.directory / 'result.json').read_text())
+                self.assertNotIn(args[-1], seen)
+                seen.add(args[-1])
+                if step == 4:
+                    self.assertTrue(all(row['eligible_count'] == 0 for row in plan['registries']))
+                    break
+                self.assertTrue(all(row['eligible_count'] == 12 - step * 3 for row in plan['registries']))
+                os.environ.update(RETENTION_OPERATION='backlog-apply', RETENTION_PLAN_SHA256=args[-1],
+                                  RETENTION_STARTED_AT='19000')
+                outputs.write_text('')
+                self.invoke(args + cache, automatic)
+                automatic.finish.assert_called_once_with(REPOSITORY, 99, 'success')
+                self.assertEqual('next_preview=true' in outputs.read_text(), step < 3)
+                for index, fixture in enumerate((self.hub, self.ghcr)):
+                    self.assertEqual(len(fixture.deletions), 3)
+                    self.assertEqual(fixture.tags, protected[index])
+                    self.assertTrue(set(plan['registries'][index]['protected']['manifests']) <= fixture.manifests.keys())
+                    fixture.deletions.clear()
+
     def test_completed_batch_cannot_authorize_next_batch(self):
         cache = ['--manifest-cache', str(self.directory / 'manifests.json')]
         with mock.patch.dict(os.environ, BACKLOG), mock.patch.object(rebuild.HubCache, 'probe'), \
@@ -617,6 +714,9 @@ class AutomaticApplyTests(unittest.TestCase):
                 self.invoke(args + cache, automatic)
             automatic.start.assert_called_once()
             self.assertEqual(first, (self.hub.deletions, self.ghcr.deletions))
+            self.assertTrue(json.loads((self.directory / 'result.json').read_text())['completed'])
+            os.environ['RETENTION_OPERATION'] = 'backlog-plan'
+            self.invoke(self.arguments + cache)
             next_plan = json.loads((self.directory / 'result.json').read_text())
             self.assertNotEqual(next_plan['plan_sha256'], args[-1])
             self.assertTrue(all(r['batch_roots'] for r in next_plan['registries']))

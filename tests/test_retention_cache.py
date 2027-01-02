@@ -58,6 +58,60 @@ class CacheTests(unittest.TestCase):
             return rebuild.plan_hub(rebuild.RetentionClient(), HUB, {}, {}, NOW, None, self.cache)
 
     @unittest.skipUnless(shutil.which('regctl'), 'requires regctl')
+    def test_config_cache_uses_live_blob_heads_with_regctl(self):
+        raw = b'{"architecture":"amd64"}\n'
+        digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
+        requests = []
+
+        class Registry(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                requests.append((self.command, self.path))
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(raw)))
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Docker-Content-Digest', digest)
+                self.end_headers()
+                if self.command == 'GET':
+                    self.wfile.write(raw)
+
+            do_GET = do_HEAD
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Registry) as server:
+            host = f'127.0.0.1:{server.server_port}'
+            client = rebuild.RetentionClient(host=f'reg={host},tls=disabled')
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for _ in range(3):
+                    self.assertEqual(client.verified_config(host + '/' + HUB, digest), json.loads(raw))
+            finally:
+                server.shutdown()
+        self.assertEqual([verb for verb, path in requests if path.endswith(digest)], ['GET', 'HEAD', 'HEAD'])
+
+    def test_config_cache_never_masks_drift_missing_headers_or_transport_errors(self):
+        raw = b'{"architecture":"arm64"}'
+        digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
+        client = rebuild.RetentionClient()
+        with mock.patch.object(sp, 'check_output', return_value=raw) as get, \
+                mock.patch.object(client, 'run', return_value='') as head:
+            client.verified_config(HUB, digest)
+            client.verified_config('ghcr.io/' + HUB, digest)
+            client.verified_config(HUB, digest)
+            self.assertEqual(get.call_count, 3)
+            head.assert_called_once()
+            get.return_value = b'{}'
+            with self.assertRaisesRegex(ValueError, 'config bytes'):
+                client.verified_config(HUB, digest)
+            head.return_value = 'Docker-Content-Digest: ' + self.keys[0]
+            with self.assertRaisesRegex(ValueError, 'HEAD digest'):
+                client.verified_config(HUB, digest)
+            head.side_effect = sp.CalledProcessError(1, [], stderr='[http 429]')
+            with self.assertRaises(sp.CalledProcessError):
+                client.verified_config(HUB, digest)
+
+    @unittest.skipUnless(shutil.which('regctl'), 'requires regctl')
     def test_regctl_resumes_against_loopback_registry(self):
         bodies = self.bodies
         keys = self.keys[:5]
