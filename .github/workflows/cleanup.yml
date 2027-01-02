@@ -8,7 +8,7 @@ on:
         default: inventory
         options: [inventory, rebuild-plan, rebuild-apply, automatic-run, backlog-plan, backlog-apply]
       backlog_graphs:
-        description: 'Backlog only. Maximum image graphs per registry. Match the reviewed preview.'
+        description: 'Backlog ceiling per registry. Preview can select fewer. Apply with the same ceiling.'
         type: choice
         options: ['1', '2', '3', '4', '5']
         default: '1'
@@ -76,6 +76,8 @@ jobs:
   automatic-apply:
     name: 🧹 Apply one protected retirement batch
     needs: automatic-gate
+    outputs:
+      next_preview: ${{ steps.apply.outputs.next_preview }}
     if: >-
       github.ref == 'refs/heads/main' && needs.automatic-gate.result == 'success' &&
       needs.automatic-gate.outputs.due == 'true'
@@ -219,6 +221,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/recovery-readback
       - name: 🧹 Revalidate both registries, offline recovery and fleet before removal
+        id: apply
         if: steps.gate.outputs.due == 'true' && steps.preview.outputs.plan_ready == 'true'
         env: *fleet_environment
         run: |
@@ -248,12 +251,15 @@ jobs:
         run: |
           if [ -n "${REGCTL_CONFIG:-}" ]; then rm -f -- "$REGCTL_CONFIG"; fi
   rebuild-retention:
+    needs: automatic-apply
     outputs:
       plan_ready: ${{ steps.preview.outputs.plan_ready }}
     name: 🛡️ Preserve deployed images and review old rebuilds
     if: >-
-      github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan' ||
-      (github.event_name == 'workflow_dispatch' && inputs.operation == 'backlog-plan'))
+      !cancelled() && github.ref == 'refs/heads/main' && (github.event.schedule == '43 5 * * 1' || inputs.operation == 'rebuild-plan' ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'backlog-plan') ||
+      (github.event_name == 'workflow_dispatch' && inputs.operation == 'backlog-apply' &&
+       needs.automatic-apply.result == 'success' && needs.automatic-apply.outputs.next_preview == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -275,6 +281,7 @@ jobs:
       - name: ⏳ Show notice and fleet readiness alongside the preview
         env: *fleet_environment
         run: |
+          if [ "$RETENTION_OPERATION" = backlog-apply ]; then export RETENTION_OPERATION=backlog-plan; fi
           python3 scripts/release/automatic-retention.py --fleet --repository "$REPOSITORY" \
             --policy build/registry-retention.json --legacy build/retired-image-builds.json --output automatic-gate.json
       - name: 🧰 Install verified registry client
@@ -320,13 +327,14 @@ jobs:
         id: preview
         env: *fleet_environment
         run: |
+          if [ "$RETENTION_OPERATION" = backlog-apply ]; then export RETENTION_OPERATION=backlog-plan; fi
           python3 scripts/release/prune-rebuilds.py --fleet --owner "$GITHUB_REPOSITORY_OWNER" \
             --catalog retention-builds.json --policy build/registry-retention.json \
             --manifest-cache "$RUNNER_TEMP/relay-manifests.json" --defer-on-quota \
             --legacy build/retired-image-builds.json --output rebuild-retention.json
       - *save_manifests
       - name: 📦 Rehearse recovery of both proposed registry batches
-        if: (inputs.operation == 'rebuild-plan' || inputs.operation == 'backlog-plan') && steps.preview.outputs.plan_ready == 'true'
+        if: (inputs.operation == 'rebuild-plan' || inputs.operation == 'backlog-plan' || inputs.operation == 'backlog-apply') && steps.preview.outputs.plan_ready == 'true'
         run: |
           set -euo pipefail
           python3 scripts/release/registry_recovery.py --owner "$GITHUB_REPOSITORY_OWNER" \
@@ -356,7 +364,9 @@ jobs:
   archive-evidence:
     name: 📚 Preserve verified publication identities
     needs: rebuild-retention
-    if: github.ref == 'refs/heads/main' && github.event.schedule == '43 5 * * 1' && needs.rebuild-retention.outputs.plan_ready == 'true'
+    if: >-
+      !cancelled() && needs.rebuild-retention.result == 'success' && github.ref == 'refs/heads/main' &&
+      github.event.schedule == '43 5 * * 1' && needs.rebuild-retention.outputs.plan_ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

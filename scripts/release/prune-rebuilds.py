@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Preview evidence-backed rebuild retention; apply only a reviewed exact plan."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
@@ -38,19 +39,49 @@ def backlog_limit():
     return int(limit)
 
 
-def check_backlog_budget(client, hub, reports, verification_seconds):
-    started = int(os.environ.get('RETENTION_STARTED_AT', '0'))
-    elapsed = time.time() - started
+def measure_checks(client, reports):
+    samples = []
+    for report in reports:
+        packages = prune.Packages(report['registry']) if is_ghcr(report['registry']) else None
+        start = time.monotonic()
+        verify(client, report, packages)
+        split = time.monotonic()
+        verify_layers(client, report)
+        samples.append((split - start, time.monotonic() - split))
+    return samples
+
+
+def quota_block(hub_report, remaining, recovery_copies):
+    reads = len(hub_report['manifest_targets']) + recovery_copies * hub_report['recovery_manifests']
+    if remaining is None or remaining <= RESERVE + reads:
+        return 'Insufficient confirmed Docker Hub quota before backlog intent'
+    return None
+
+
+def budget_block(reports, samples, elapsed, remaining, recovery_copies=0):
     estimate = 0
-    for report, seconds in zip(reports, verification_seconds, strict=True):
+    for report, (snapshot, layers) in zip(reports, samples, strict=True):
         count = len(report['manifest_targets']) + len(report['package_targets'])
-        # Full checks at entry and exit, and on both sides of every removal.
-        estimate += (2 + 2 * count) * seconds + 30 * count
-    if elapsed < 0 or elapsed + estimate * 1.25 + 600 >= 300 * 60:
-        raise ValueError('Insufficient job time before intent. Review a smaller backlog batch.')
+        estimate += (2 + 2 * count) * snapshot + 2 * layers + 30 * count
+    total = elapsed + estimate * 1.25 + 600
+    print(f'Backlog budget: {total / 60:.1f}/300 minutes including reserves, Hub pulls remaining {remaining}')
+    if elapsed < 0 or total >= 300 * 60:
+        return 'Insufficient job time before intent'
+    return quota_block(reports[0], remaining, recovery_copies)
+
+
+def check_backlog_budget(client, hub, reports, samples):
+    started = int(os.environ.get('RETENTION_STARTED_AT', '0'))
     remaining = remaining_pulls(client, hub)
-    if remaining is None or remaining <= RESERVE + len(reports[0]['manifest_targets']):
-        raise ValueError('Insufficient confirmed Docker Hub quota before backlog intent')
+    reason = budget_block(reports, samples, time.time() - started, remaining)
+    if reason:
+        raise ValueError(reason + '. Review a fresh backlog preview.')
+
+
+def check_in_parallel(check, items):
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for _ in pool.map(check, items):
+            pass
 
 
 class RetentionClient(Client):
@@ -59,7 +90,26 @@ class RetentionClient(Client):
     def __init__(self, cwd=None, host=None):
         super().__init__(cwd, host)
         self.bodies = {}
+        self.configs = {}
         self.cache = None
+
+    def verified_config(self, registry, digest):
+        if not DIGEST.fullmatch(digest):
+            raise ValueError('Invalid protected config digest')
+        key = (registry, digest)
+        if key in self.configs:
+            headers = self.run('blob', 'head', registry, digest, '--format', 'raw-headers')
+            found = re.findall(r'(?im)^docker-content-digest:[ \t]*(\S+)', headers)
+            if found:
+                if found != [digest]:
+                    raise ValueError('Protected config HEAD digest changed')
+                return self.configs[key]
+        raw = sp.check_output([self.executable, *self.options, 'blob', 'get', registry, digest],
+                              cwd=self.cwd, stderr=sp.PIPE)
+        if 'sha256:' + hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError('Protected config bytes changed')
+        self.configs[key] = json.loads(raw)
+        return self.configs[key]
 
     def manifest(self, reference):
         registry, separator, digest = reference.rpartition('@')
@@ -101,14 +151,14 @@ class RetentionClient(Client):
         return manifest
 
 
-def plan_hub(client, hub, catalog, policy, now, legacy, path):
+def plan_hub(client, hub, catalog, policy, now, legacy, path, choices=None):
     if path is None:
-        return plan_registry(client, hub, catalog, policy, now, None, legacy)
+        return plan_registry(client, hub, catalog, policy, now, None, legacy, choices)
     cache = HubCache(path, hub)
     client.cache = cache
     try:
         cache.probe(client)
-        result = plan_registry(client, hub, catalog, policy, now, None, legacy)
+        result = plan_registry(client, hub, catalog, policy, now, None, legacy, choices)
         cache.probe(client)
         return result
     except sp.CalledProcessError as error:
@@ -260,7 +310,7 @@ def legacy_roots(graph, legacy, keep):
     return roots
 
 
-def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=None):
+def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=None, choices=None):
     validate_policy(policy, now)
     graph = prune.Graph(client, registry)
     tags = sorted(client.run('tag', 'ls', registry).splitlines())
@@ -335,26 +385,42 @@ def plan_registry(client, registry, catalog, policy, now, packages=None, legacy=
     if graph.closure(roots) - protected != eligible:
         raise ValueError('Cannot partition the candidate manifest graph safely')
     limit = policy.get('max_graphs_per_registry', 1)
+    report = {
+        'registry': registry, 'keep_version': version, 'tag_inventory': tag_roots,
+        'eligible_count': len(eligible),
+        'protected': {'roots': tag_roots, 'manifests': {x: graph.manifests[x] for x in sorted(protected)}},
+        'protected_configs': {manifest['config']['digest']: graph.configs[manifest['config']['digest']]
+                              for x, manifest in graph.manifests.items() if x in protected and manifest.get('config')},
+        'package_inventory': sorted(by_digest.values(), key=lambda item: item['id']),
+        'unknown_hub_images': ('Not enumerated; only recorded publication digests can be targeted'
+                               if packages is None else None),
+    }
+    for size in range(limit, 0, -1):
+        batch = select_batch(graph, eligible, protected, roots, size, packages, by_digest)
+        if len(batch['manifest_targets']) + len(batch['package_targets']) > size * 5:
+            if size == limit:
+                raise ValueError('Unexpectedly large image graph in the selected batch')
+            continue
+        batch.update(attempts=[], removed_manifests=[], removed_packages=[], applied=False)
+        if choices is None:
+            return {**report, **batch}
+        batch['recovery_manifests'] = sum(len(graph.closure([root])) for root in batch['batch_roots'])
+        choices[size] = {**report, **batch}
+    return choices[limit]
+
+
+def select_batch(graph, eligible, protected, roots, limit, packages, by_digest):
     selected = roots[:limit]
     deferred = graph.closure(roots[limit:]) - protected
     targets = eligible - deferred
-    if len(targets) > limit * 5:
-        raise ValueError('Unexpectedly large image graph in the selected batch')
     if packages is not None and not targets <= set(by_digest):
         raise ValueError('Missing package versions in the selected batch')
     ordered = sorted(targets, key=lambda digest: (-len(graph.closure([digest])), digest))
     package_targets = [by_digest[digest] for digest in ordered if digest in by_digest]
     if any(item['tags'] for item in package_targets):
         raise ValueError('Rebuild retention must never delete a tagged package version')
-    return {'registry': registry, 'keep_version': version, 'tag_inventory': tag_roots,
-            'eligible_count': len(eligible), 'batch_roots': selected, 'deferred_count': len(deferred),
-            'protected': {'roots': tag_roots, 'manifests': {x: graph.manifests[x] for x in sorted(protected)}},
-            'protected_configs': {manifest['config']['digest']: graph.configs[manifest['config']['digest']]
-                                  for x, manifest in graph.manifests.items() if x in protected and manifest.get('config')},
-            'manifest_targets': ordered if packages is None else [], 'package_targets': package_targets,
-            'package_inventory': sorted(by_digest.values(), key=lambda item: item['id']),
-            'unknown_hub_images': 'Not enumerated; only recorded publication digests can be targeted' if packages is None else None,
-            'attempts': [], 'removed_manifests': [], 'removed_packages': [], 'applied': False}
+    return {'batch_roots': selected, 'deferred_count': len(deferred),
+            'manifest_targets': ordered if packages is None else [], 'package_targets': package_targets}
 
 
 def verify_tags(client, report):
@@ -365,7 +431,25 @@ def verify_tags(client, report):
 
 def verify(client, report, packages=None):
     verify_tags(client, report)
-    prune.verify(client, report)
+    prune.verify(client, report, heads_only=True)
+    registry = report['registry']
+
+    def check_manifest(item):
+        digest, expected = item
+        if client.manifest(registry + '@' + digest) != expected:
+            raise ValueError('Protected image manifest changed: ' + digest)
+
+    def check_config(item):
+        digest, expected = item
+        if hasattr(client, 'verified_config'):
+            actual = client.verified_config(registry, digest)
+        else:
+            actual = json.loads(client.run('blob', 'get', registry, digest))
+        if actual != expected:
+            raise ValueError('Protected image config changed')
+
+    check_in_parallel(check_manifest, report['protected']['manifests'].items())
+    check_in_parallel(check_config, report['protected_configs'].items())
     if packages is not None:
         removed = {item['id'] for item in report['removed_packages']}
         expected = [item for item in report['package_inventory'] if item['id'] not in removed]
@@ -421,10 +505,38 @@ def apply_registry(client, report, packages=None, save=lambda: None, checkpoint=
 def verify_layers(client, report):
     layers = {layer['digest'] for manifest in report['protected']['manifests'].values()
               for layer in manifest.get('layers', [])}
-    for digest in sorted(layers):
+
+    def check_layer(digest):
         if not DIGEST.fullmatch(digest):
             raise ValueError('Invalid retained layer digest')
         client.run('blob', 'head', report['registry'], digest)
+
+    check_in_parallel(check_layer, sorted(layers))
+
+
+def choose_backlog(client, hub, candidates, fingerprint, planning_seconds, applying):
+    if os.environ['RETENTION_OPERATION'] == 'backlog-apply':
+        for reports in candidates:
+            if fingerprint(reports) == os.environ['RETENTION_PLAN_SHA256']:
+                if not applying:
+                    reason = quota_block(reports[0], remaining_pulls(client, hub), recovery_copies=1)
+                    if reason:
+                        raise QuotaDeferred(reason)
+                return reports
+        raise ValueError('Deletion blocked: provide the SHA256 of an unchanged reviewed preview')
+
+    largest = candidates[0]
+    if not any(report['batch_roots'] for report in largest):
+        return largest
+    samples = measure_checks(client, largest)
+    remaining = remaining_pulls(client, hub)
+    # Apply plans twice, verifies once before intent and uploads a recovery copy.
+    elapsed = 2 * planning_seconds + sum(sum(pair) for pair in samples) + 900
+    for reports in candidates:
+        reason = budget_block(reports, samples, elapsed, remaining, recovery_copies=2)
+        if not reason:
+            return reports
+    raise QuotaDeferred(reason + ' even for the smallest available batch.')
 
 
 def confirm_plan(expected, supplied):
@@ -508,20 +620,30 @@ def main():
     hub = args.owner.lower() + '/onion-relay'
     ghcr = 'ghcr.io/' + hub
     packages = SavedPackages() if args.ghcr_inventory else prune.Packages(ghcr)
-    github_plan = plan_registry(client, ghcr, catalog, planning_policy, now, packages, legacy)
+    started = time.monotonic()
+    hub_choices, github_choices = ({}, {}) if limit else (None, None)
+
+    def plan_hash(rows):
+        return hash_json({'policy': planning_policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
+                          'releases_before': before, 'registries': rows})
+
+    github_plan = plan_registry(client, ghcr, catalog, planning_policy, now, packages, legacy, github_choices)
     try:
-        hub_plan = plan_hub(client, hub, catalog, planning_policy, now, legacy, args.manifest_cache)
+        hub_plan = plan_hub(client, hub, catalog, planning_policy, now, legacy, args.manifest_cache, hub_choices)
+        reports = [hub_plan, github_plan]
+        if limit:
+            sizes = sorted(hub_choices.keys() & github_choices.keys(), reverse=True)
+            candidates = [[hub_choices[size], github_choices[size]] for size in sizes]
+            reports = choose_backlog(client, hub, candidates, plan_hash, time.monotonic() - started, args.apply)
     except QuotaDeferred as error:
         if not args.defer_on_quota:
             raise SystemExit(str(error) + ' No deletion started.') from None
         output('plan_ready', 'false')
         print('::warning title=Retention deferred::' + str(error))
         planning_message(f'### ⏳ Retention deferred\n\n{error} No plan, recovery or deletion. '
-                         'Retry after quota replenishes. The next run will recheck all live protections.')
+                         'Start a fresh preview when time and quota allow. All protections will be rechecked.')
         return
-    reports = [hub_plan, github_plan]
-    fingerprint = hash_json({'policy': planning_policy, 'legacy': legacy, 'publication_run': catalog['publication_run'],
-                             'releases_before': before, 'registries': reports})
+    fingerprint = plan_hash(reports)
     protection = deployment_protection(policy, now)
     paused = policy.get('deletion_paused') is not False
     result = {'plan_sha256': fingerprint, 'deployment_review_complete': protection['ready'],
@@ -547,31 +669,29 @@ def main():
         with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
             summary.write(f"## 🛡️ Rebuild retention preview\n\nPlan SHA256: `{fingerprint}`\n\n")
             if limit:
-                summary.write(f"Backlog batch · up to {limit} image graphs per registry. Review each root before applying.\n\n")
+                if os.environ['RETENTION_OPERATION'] == 'backlog-plan':
+                    summary.write(f"New preview · review the receipt and use the same ceiling of {limit} for apply.\n\n")
+                else:
+                    summary.write(f"Current batch · ceiling of {limit} graphs per registry. Do not reuse this hash.\n\n")
             summary.write(f"Deployment coverage verified: **{protection['ready']}** · Deletion paused: **{paused}**\n\n")
             summary.write(protection['reason'] + '\n\n')
             for report in reports:
                 count = len(report['manifest_targets']) + len(report['package_targets'])
                 summary.write(f"- {report['registry']}: {report['eligible_count']} potential targets, "
-                              f"{count} in this batch, {report['deferred_count']} deferred\n")
+                              f"{len(report['batch_roots'])} graphs, {count} in this batch, {report['deferred_count']} deferred\n")
             summary.write('\n📎 Review the protection graphs and limitations in the retained artifact before any removal.\n')
     if args.apply:
         confirm_plan(fingerprint, args.confirm_plan)
         if limit:
             confirm_plan(fingerprint, os.environ['RETENTION_PLAN_SHA256'])
-        verification_seconds = []
-        for report in reports:
-            started = time.monotonic()
-            verify(client, report, prune.Packages(report['registry']) if is_ghcr(report['registry']) else None)
-            verify_layers(client, report)
-            verification_seconds.append(time.monotonic() - started)
+        samples = measure_checks(client, reports)
         deployment = None
         if automatic and any(report['manifest_targets'] or report['package_targets'] for report in reports):
             if not args.recovery_dir:
                 raise ValueError('Missing independent recovery batch')
             registry_recovery.recover(result, args.recovery_dir, args.owner.lower(), offline=True)
             if limit:
-                check_backlog_budget(client, hub, reports, verification_seconds)
+                check_backlog_budget(client, hub, reports, samples)
             fleet.recheck(policy, datetime.now(timezone.utc))
             if authorize() != gate:
                 raise ValueError('Retirement authorization changed during planning')
@@ -606,12 +726,15 @@ def main():
                 automatic.finish(repository, deployment, 'success')
             outcome = 'completed' if deployment else 'clean'
             print('Retention ' + outcome)
+            if limit and deployment and any(row['deferred_count'] for row in reports):
+                output('next_preview', 'true')
             if os.environ.get('GITHUB_STEP_SUMMARY'):
                 with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
                     summary.write(f'\n## 🧹 Retirement · {outcome.upper()}\n')
                     for report in reports:
                         count = len(report['removed_packages']) + len(report['removed_manifests'])
-                        summary.write(f"- {report['registry']}: {count} verified removals\n")
+                        summary.write(f"- {report['registry']}: {count} verified removals, "
+                                      f"{report['deferred_count']} deferred at planning time\n")
         except Exception:
             result['completed'] = False
             result['interrupted'] = True
